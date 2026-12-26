@@ -7,10 +7,10 @@ import java.util.ArrayList;
 // only integrates the trajectory; smoothing happens offline)
 // ------------------------------------------------------------------
 class OfflineEstimator {
-    static final int TW = 256;
-    static final int TH = 144;
+    static final int TW = 320;
+    static final int TH = 180;
     private static final int BLOCK = 16;
-    private static final int SEARCH = 10;
+    private static final int SEARCH = 12;
     private static final int STEP = 32;
     private static final float MAX_SAD_PER_PIXEL = 22f;
 

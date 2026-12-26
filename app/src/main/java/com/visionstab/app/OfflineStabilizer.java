@@ -47,10 +47,16 @@ import java.util.concurrent.TimeUnit;
 public class OfflineStabilizer {
 
     private static final String TAG = "VisionStabApp";
-    private static final int TW = 256;
-    private static final int TH = 144;
+    private static final int TW = 320;
+    private static final int TH = 180;
     private static final float MAX_SHIFT = 0.06f;
     private static final float MAX_ROT = 0.06f;
+    private static final float[] IDENTITY_MATRIX = {
+            1f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            0f, 0f, 0f, 1f
+    };
 
     public interface Progress {
         void onProgress(String stage, int percent);
@@ -125,9 +131,17 @@ public class OfflineStabilizer {
             final OfflineEstimator est = estimator;
             final int fTex1 = tex1;
             final int[] pass1Frames = {0};
+            final float[] probeMatrix = new float[16];
+            final boolean[] probeSet = {false};
             runDecoder(decoder1, extractor1, st1, cbHandler, (ptsUs, m) -> {
+                if (!probeSet[0]) {
+                    System.arraycopy(m, 0, probeMatrix, 0, 16);
+                    probeSet[0] = true;
+                }
                 glPass1.bindFramebuffer(TW, TH);
-                glPass1.draw(fTex1, m, 1.0f, 0f, 0f, 0f);
+                // Track in coded-buffer space (identity matrix): no
+                // rotation/squeeze distortion of the motion estimates.
+                glPass1.draw(fTex1, IDENTITY_MATRIX, 1.0f, 0f, 0f, 0f);
                 byte[] gray = glPass1.readGray();
                 est.accept(gray);
                 pass1Frames[0]++;
@@ -146,6 +160,16 @@ public class OfflineStabilizer {
             int frameCount = est.size();
             if (frameCount < 2) throw new IllegalStateException("too few frames: " + frameCount);
             Log.i(TAG, "pass1 frames=" + frameCount);
+            // If the SurfaceTexture matrix rotates (portrait video in a
+            // landscape coded buffer), render the output in display
+            // orientation; otherwise keep coded size + container hint.
+            boolean matrixRotated = Math.abs(probeMatrix[4]) > Math.abs(probeMatrix[0])
+                    || Math.abs(probeMatrix[1]) > Math.abs(probeMatrix[5]);
+            int outW = matrixRotated ? codedH : codedW;
+            int outH = matrixRotated ? codedW : codedH;
+            Log.i(TAG, "matrixRotated=" + matrixRotated + " out=" + outW + "x" + outH
+                    + " m0=" + probeMatrix[0] + " m1=" + probeMatrix[1]
+                    + " m4=" + probeMatrix[4] + " m5=" + probeMatrix[5]);
 
             // ---- trajectory smoothing (non-causal, vidstab-like) ----
             report(progress, "Suavizando trayectoria", 47);
@@ -185,7 +209,7 @@ public class OfflineStabilizer {
             outFd = ctx.getContentResolver().openFileDescriptor(outputUri, "wt");
             if (outFd == null) throw new IllegalStateException("cannot open output");
             muxer = new MediaMuxer(outFd.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-            if (rotation != 0) {
+            if (!matrixRotated && rotation != 0) {
                 muxer.setOrientationHint(rotation);
             }
 
@@ -201,7 +225,7 @@ public class OfflineStabilizer {
             int bitrate = videoFormat2.containsKey(MediaFormat.KEY_BIT_RATE)
                     ? videoFormat2.getInteger(MediaFormat.KEY_BIT_RATE) : 10_000_000;
             if (bitrate <= 0) bitrate = 10_000_000;
-            MediaFormat encFormat = MediaFormat.createVideoFormat("video/avc", codedW, codedH);
+            MediaFormat encFormat = MediaFormat.createVideoFormat("video/avc", outW, outH);
             encFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             encFormat.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
             encFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);

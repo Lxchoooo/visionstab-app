@@ -16,8 +16,8 @@ import java.nio.FloatBuffer;
 // Minimal EGL/GLES2 helper (own context, off the live module path)
 // ------------------------------------------------------------------
 class OfflineGl {
-    static final int TW = 256;
-    static final int TH = 144;
+    static final int TW = 320;
+    static final int TH = 180;
 
     EGLDisplay display;
     private EGLContext context;
