@@ -1,0 +1,329 @@
+package com.visionstab.app;
+
+/**
+ * Camera-path correction math for the experimental stabilization
+ * engine, implemented from the algorithm description (cumulative
+ * similarity path, Gaussian smoothing in seconds with reflected
+ * end-line padding, one static zoom for the whole clip, and
+ * per-frame easing when the zoom cap cannot hide the edges).
+ * Validated against a Python prototype with synthetic cases:
+ * alternating shake is held still, a steady pan is untouched,
+ * zoom-needed matches analytic values, and capped easing keeps
+ * every frame inside the allowed zoom.
+ *
+ * All quantities are in normalised picture units: origin at the
+ * frame centre, y down, frame height = 1. A similarity is stored
+ * as {a, b, tx, ty} with matrix [[a,-b,tx],[b,a,ty]].
+ */
+public final class PathSmoother {
+
+    private PathSmoother() {
+    }
+
+    public static final class Correction {
+        /** Per-frame picture->source maps {a,b,tx,ty}, zoom folded in. */
+        public final double[][] maps;
+        /** Static zoom applied over the whole clip (>= 1). */
+        public final double zoom;
+        /** Zoom the full correction would need to hide every edge. */
+        public final double needed;
+        /** RMS of centre displacement from the smooth path (normalised). */
+        public final double shake;
+
+        Correction(double[][] maps, double zoom, double needed, double shake) {
+            this.maps = maps;
+            this.zoom = zoom;
+            this.needed = needed;
+            this.shake = shake;
+        }
+    }
+
+    /**
+     * @param steps per-frame similarity steps {tx, ty, angle, logScale}
+     *              mapping scene points from the previous frame to this
+     *              one (element 0 is ignored, conventionally zeros)
+     * @param intervalSec usual time between frames (seconds)
+     * @param aspect frame width / height of the processed picture
+     * @param sigmaSec Gaussian smoothing width in seconds
+     * @param maxZoom hard cap for the static zoom (>= 1)
+     */
+    public static Correction correct(double[][] steps, double intervalSec,
+                                     double aspect, double sigmaSec, double maxZoom,
+                                     boolean tripod, boolean keepRotation) {
+        int n = steps.length;
+        if (n == 0) {
+            return new Correction(new double[0][], 1.0, 1.0, 0.0);
+        }
+        if (!(intervalSec > 0)) intervalSec = 1.0 / 30.0;
+        if (!(aspect > 0)) aspect = 16.0 / 9.0;
+        double sigmaFrames = sigmaSec / intervalSec;
+        if (!(maxZoom >= 1.0)) maxZoom = Double.POSITIVE_INFINITY;
+
+        // Cumulative path of similarities.
+        double[][] path = new double[n][];
+        double[] cam = {1.0, 0.0, 0.0, 0.0};
+        for (int i = 0; i < n; i++) {
+            if (i > 0) {
+                double[] st = steps[i];
+                double sc = Math.exp(st[3]);
+                double[] step = {
+                        sc * Math.cos(st[2]), sc * Math.sin(st[2]), st[0], st[1]};
+                cam = compose(step, cam);
+            }
+            path[i] = cam;
+        }
+
+        // Poses with unwrapped angle.
+        double[][] poses = new double[n][4];
+        for (int i = 0; i < n; i++) {
+            double[] s = path[i];
+            double ang = Math.atan2(s[1], s[0]);
+            if (i > 0) {
+                double tau = 2.0 * Math.PI;
+                ang += Math.round((poses[i - 1][2] - ang) / tau) * tau;
+            }
+            double scale = Math.max(Math.hypot(s[0], s[1]), 1e-9);
+            poses[i][0] = s[2];
+            poses[i][1] = s[3];
+            poses[i][2] = ang;
+            poses[i][3] = Math.log(scale);
+        }
+
+        // Smoothed poses.
+        double[][] smooth = new double[n][4];
+        if (tripod) {
+            double[] mean = new double[4];
+            for (double[] p : poses) {
+                for (int k = 0; k < 4; k++) mean[k] += p[k] / n;
+            }
+            for (int i = 0; i < n; i++) {
+                smooth[i][0] = mean[0];
+                smooth[i][1] = mean[1];
+                smooth[i][2] = keepRotation ? poses[i][2] : mean[2];
+                smooth[i][3] = mean[3];
+            }
+        } else {
+            double[][] curves = new double[4][];
+            for (int k = 0; k < 4; k++) {
+                double[] col = new double[n];
+                for (int i = 0; i < n; i++) col[i] = poses[i][k];
+                curves[k] = gaussian(col, sigmaFrames);
+            }
+            for (int i = 0; i < n; i++) {
+                smooth[i][0] = curves[0][i];
+                smooth[i][1] = curves[1][i];
+                smooth[i][2] = keepRotation ? poses[i][2] : curves[2][i];
+                smooth[i][3] = curves[3][i];
+            }
+        }
+
+        // Maps at full correction, and the static zoom they need.
+        double[][] maps = new double[n][];
+        for (int i = 0; i < n; i++) {
+            maps[i] = mapAt(path, poses, smooth, i, 1.0);
+        }
+        double needed = 1.0;
+        for (int i = 0; i < n; i++) {
+            needed = Math.max(needed, zoomNeeded(maps[i], aspect));
+        }
+        if (Double.isInfinite(needed)) needed = maxZoom;
+        double zoom = Math.min(needed, maxZoom);
+
+        if (needed > zoom + 1e-9) {
+            // Ease each frame's correction just far enough to fit the
+            // zoom, then smooth the easing without exceeding any
+            // frame's own allowance.
+            double[] eased = new double[n];
+            for (int i = 0; i < n; i++) {
+                if (zoomNeeded(maps[i], aspect) <= zoom) {
+                    eased[i] = 1.0;
+                    continue;
+                }
+                double lo = 0.0, hi = 1.0;
+                for (int it = 0; it < 14; it++) {
+                    double mid = 0.5 * (lo + hi);
+                    if (zoomNeeded(mapAt(path, poses, smooth, i, mid), aspect) <= zoom) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                eased[i] = lo;
+            }
+            int radius = Math.max(1, (int) Math.round(sigmaFrames));
+            double[] smoothedEased = boxMean(boxMin(eased, radius), radius);
+            for (int i = 0; i < n; i++) {
+                double[] cand = mapAt(path, poses, smooth, i, smoothedEased[i]);
+                if (zoomNeeded(cand, aspect) <= zoom + 1e-9) {
+                    maps[i] = cand;
+                }
+            }
+        }
+
+        // Shake metric before folding the zoom in.
+        double squares = 0.0;
+        for (double[] m : maps) {
+            squares += m[2] * m[2] + m[3] * m[3];
+        }
+        double shake = Math.sqrt(squares / Math.max(1, n));
+
+        // Fold the static zoom into every map: final = unzoom after map.
+        double[] unzoom = {1.0 / zoom, 0.0, 0.0, 0.0};
+        for (int i = 0; i < n; i++) {
+            maps[i] = compose(unzoom, maps[i]);
+        }
+        return new Correction(maps, zoom, needed, shake);
+    }
+
+    private static double[] mapAt(double[][] path, double[][] poses,
+                                  double[][] smooth, int i, double t) {
+        double[] target = toSimilarity(lerpPose(poses[i], smooth[i], t));
+        return compose(path[i], inverse(target));
+    }
+
+    private static double[] lerpPose(double[] p, double[] q, double t) {
+        return new double[]{
+                p[0] + (q[0] - p[0]) * t,
+                p[1] + (q[1] - p[1]) * t,
+                p[2] + (q[2] - p[2]) * t,
+                p[3] + (q[3] - p[3]) * t};
+    }
+
+    private static double[] toSimilarity(double[] pose) {
+        double sc = Math.exp(pose[3]);
+        return new double[]{sc * Math.cos(pose[2]), sc * Math.sin(pose[2]), pose[0], pose[1]};
+    }
+
+    /** Applies s1 first, then s2. Similarity as {a,b,tx,ty}. */
+    private static double[] compose(double[] s2, double[] s1) {
+        return new double[]{
+                s2[0] * s1[0] - s2[1] * s1[1],
+                s2[0] * s1[1] + s2[1] * s1[0],
+                s2[0] * s1[2] - s2[1] * s1[3] + s2[2],
+                s2[1] * s1[2] + s2[0] * s1[3] + s2[3]};
+    }
+
+    private static double[] inverse(double[] s) {
+        double d = s[0] * s[0] + s[1] * s[1];
+        return new double[]{
+                s[0] / d, -s[1] / d,
+                -(s[0] * s[2] + s[1] * s[3]) / d,
+                (s[1] * s[2] - s[0] * s[3]) / d};
+    }
+
+    /** Least zoom at which map keeps the whole picture inside the frame. */
+    public static double zoomNeeded(double[] map, double aspect) {
+        double a = map[0], b = map[1], tx = map[2], ty = map[3];
+        double hw = aspect / 2.0, hh = 0.5;
+        double zoom = 1.0;
+        double[][] corners = {{-hw, -hh}, {hw, -hh}, {-hw, hh}, {hw, hh}};
+        for (double[] c : corners) {
+            double x = a * c[0] - b * c[1];
+            double y = b * c[0] + a * c[1];
+            double[][] axes = {{x, tx, hw}, {y, ty, hh}};
+            for (double[] ax : axes) {
+                double reach = ax[0], shift = ax[1], half = ax[2];
+                double room = reach > 0.0 ? half - shift : half + shift;
+                if (Math.abs(reach) <= 1e-12) {
+                    if (Math.abs(shift) > half) return Double.POSITIVE_INFINITY;
+                    continue;
+                }
+                if (room <= 0.0) return Double.POSITIVE_INFINITY;
+                zoom = Math.max(zoom, Math.abs(reach) / room);
+            }
+        }
+        return zoom;
+    }
+
+    /**
+     * Gaussian smoothing via three box passes (same variance relation:
+     * 3*(w^2-1)/12 = sigma^2), ends padded by reflecting through
+     * least-squares lines fitted to each end.
+     */
+    public static double[] gaussian(double[] values, double sigma) {
+        int n = values.length;
+        if (n < 2 || Double.isNaN(sigma) || sigma < 0.5) {
+            return values.clone();
+        }
+        double width = Math.sqrt(4.0 * sigma * sigma + 1.0);
+        int radius = Math.max(1, (int) Math.round((width - 1.0) / 2.0));
+        int pad = 3 * radius + 1;
+        int reach = Math.min(2 * radius + 1, n);
+        double startLine = lineAt(values, 0, reach, 0.0);
+        double endLine = lineAt(values, n - reach, reach, reach - 1.0);
+        int len = n + 2 * pad;
+        double[] padded = new double[len];
+        for (int i = 0; i < len; i++) {
+            padded[i] = reflected(values, startLine, endLine, i - pad);
+        }
+        for (int pass = 0; pass < 3; pass++) {
+            padded = boxMean(padded, radius);
+        }
+        double[] out = new double[n];
+        System.arraycopy(padded, pad, out, 0, n);
+        return out;
+    }
+
+    private static double reflected(double[] v, double start, double end, int idx) {
+        int last = v.length - 1;
+        if (last <= 0) return v[0];
+        double sign = 1.0;
+        double offset = 0.0;
+        int i = idx;
+        while (true) {
+            if (i < 0) {
+                offset += sign * 2.0 * start;
+                sign = -sign;
+                i = -i;
+            } else if (i > last) {
+                offset += sign * 2.0 * end;
+                sign = -sign;
+                i = 2 * last - i;
+            } else {
+                return offset + sign * v[i];
+            }
+        }
+    }
+
+    /** Least-squares line through values[from..from+count), evaluated at x. */
+    private static double lineAt(double[] values, int from, int count, double x) {
+        if (count < 2) return values[from];
+        double meanX = (count - 1) / 2.0;
+        double meanY = 0.0;
+        for (int i = 0; i < count; i++) meanY += values[from + i] / count;
+        double sxy = 0.0, sxx = 0.0;
+        for (int i = 0; i < count; i++) {
+            double dx = i - meanX;
+            sxy += dx * (values[from + i] - meanY);
+            sxx += dx * dx;
+        }
+        if (sxx == 0.0) return meanY;
+        return meanY + (sxy / sxx) * (x - meanX);
+    }
+
+    private static double[] boxMean(double[] values, int radius) {
+        int n = values.length;
+        double[] prefix = new double[n + 1];
+        for (int i = 0; i < n; i++) prefix[i + 1] = prefix[i] + values[i];
+        double[] out = new double[n];
+        for (int i = 0; i < n; i++) {
+            int from = Math.max(0, i - radius);
+            int to = Math.min(n, i + radius + 1);
+            out[i] = (prefix[to] - prefix[from]) / (to - from);
+        }
+        return out;
+    }
+
+    private static double[] boxMin(double[] values, int radius) {
+        int n = values.length;
+        double[] out = new double[n];
+        for (int i = 0; i < n; i++) {
+            double m = Double.POSITIVE_INFINITY;
+            int from = Math.max(0, i - radius);
+            int to = Math.min(n, i + radius + 1);
+            for (int k = from; k < to; k++) m = Math.min(m, values[k]);
+            out[i] = m;
+        }
+        return out;
+    }
+}
