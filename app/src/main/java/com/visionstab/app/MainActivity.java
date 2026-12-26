@@ -4,12 +4,14 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.ContentUris;
 import android.content.ContentValues;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.util.Log;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -33,15 +35,19 @@ public class MainActivity extends Activity {
 
     private static final String TAG = "VisionStabApp";
     private static final int PERM_REQ = 42;
+    private static final int PICK_REQ = 43;
     private static final String OUT_PREFIX = "VID_estabilizado_";
 
     private TextView latestText;
     private TextView statusText;
+    private Button chooseButton;
     private Button stabilizeButton;
     private ProgressBar progressBar;
 
     private Uri latestVideoUri;
     private String latestVideoName;
+    private Uri selectedVideoUri;
+    private String selectedVideoName;
     private volatile boolean running;
     private Uri pendingOutputUri;
 
@@ -62,7 +68,7 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView modeText = new TextView(this);
-        modeText.setText("\nEstabiliza el ultimo video de la galeria "
+        modeText.setText("\nEstabiliza el video que elijas (o el ultimo de la galeria) "
                 + "con analisis de dos pasadas (sin root) y lo guarda en "
                 + "Movies/VisionStab.\n");
         modeText.setTextSize(15);
@@ -72,8 +78,13 @@ public class MainActivity extends Activity {
         latestText.setTextSize(15);
         root.addView(latestText);
 
+        chooseButton = new Button(this);
+        chooseButton.setText("Elegir video");
+        chooseButton.setOnClickListener(v -> pickVideo());
+        root.addView(chooseButton);
+
         stabilizeButton = new Button(this);
-        stabilizeButton.setText("Estabilizar ultimo video");
+        stabilizeButton.setText("Estabilizar video elegido / ultimo");
         stabilizeButton.setOnClickListener(v -> startStabilization());
         root.addView(stabilizeButton);
 
@@ -124,6 +135,48 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void pickVideo() {
+        if (running) return;
+        Intent intent = new Intent(Intent.ACTION_PICK, MediaStore.Video.Media.EXTERNAL_CONTENT_URI);
+        intent.setType("video/*");
+        try {
+            startActivityForResult(intent, PICK_REQ);
+        } catch (Throwable t) {
+            statusText.setText("No se pudo abrir el selector de videos: " + t.getMessage());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == PICK_REQ && resultCode == RESULT_OK
+                && data != null && data.getData() != null) {
+            selectedVideoUri = data.getData();
+            selectedVideoName = queryDisplayName(selectedVideoUri);
+            latestText.setText("\nVideo elegido: " + selectedVideoName + "\n");
+            stabilizeButton.setEnabled(true);
+            statusText.setText("Video elegido. Tocá Estabilizar cuando quieras.");
+        }
+    }
+
+    private String queryDisplayName(Uri uri) {
+        Cursor cursor = null;
+        try {
+            cursor = getContentResolver().query(uri,
+                    new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                String name = cursor.getString(0);
+                if (name != null && !name.isEmpty()) return name;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "display name query failed: " + t);
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+        String segment = uri.getLastPathSegment();
+        return segment != null ? segment : uri.toString();
+    }
+
     private void refreshLatest() {
         if (running) return;
         if (!hasVideoPermission()) {
@@ -156,7 +209,10 @@ public class MainActivity extends Activity {
         } finally {
             if (cursor != null) cursor.close();
         }
-        if (latestVideoUri != null) {
+        if (selectedVideoUri != null) {
+            latestText.setText("\nVideo elegido: " + selectedVideoName + "\n");
+            stabilizeButton.setEnabled(true);
+        } else if (latestVideoUri != null) {
             latestText.setText("\nUltimo video: " + latestVideoName + "\n");
             stabilizeButton.setEnabled(true);
         } else {
@@ -178,8 +234,9 @@ public class MainActivity extends Activity {
     }
 
     private void startStabilization() {
-        if (running || latestVideoUri == null) return;
-        final Uri inputUri = latestVideoUri;
+        final Uri inputUri = selectedVideoUri != null ? selectedVideoUri : latestVideoUri;
+        final String inputName = selectedVideoUri != null ? selectedVideoName : latestVideoName;
+        if (running || inputUri == null) return;
         final Uri outputUri = createOutputEntry();
         if (outputUri == null) {
             statusText.setText("No se pudo crear el archivo de salida.");
@@ -189,8 +246,8 @@ public class MainActivity extends Activity {
         running = true;
         stabilizeButton.setEnabled(false);
         progressBar.setProgress(0);
-        statusText.setText("Procesando " + latestVideoName + " ...");
-        Log.i(TAG, "start offline stabilization: " + latestVideoName + " -> " + outputUri);
+        statusText.setText("Procesando " + inputName + " ...");
+        Log.i(TAG, "start offline stabilization: " + inputName + " -> " + outputUri);
 
         new Thread(() -> {
             try {

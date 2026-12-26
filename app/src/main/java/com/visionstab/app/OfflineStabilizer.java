@@ -416,14 +416,19 @@ public class OfflineStabilizer {
                     decoder.releaseOutputBuffer(outIdx, false);
                     break;
                 }
-                if (!frameSemaphore.tryAcquire(3, TimeUnit.SECONDS)) {
+                // For SurfaceTexture output the frame is only queued to
+                // the SurfaceTexture when the buffer is released with
+                // render=true, and onFrameAvailable fires after that.
+                // So release first, then wait for the callback.
+                long ptsUs = info.presentationTimeUs;
+                decoder.releaseOutputBuffer(outIdx, true);
+                if (!frameSemaphore.tryAcquire(10, TimeUnit.SECONDS)) {
                     throw new IllegalStateException("timed out waiting for decoded frame");
                 }
                 surfaceTexture.updateTexImage();
                 float[] matrix = new float[16];
                 surfaceTexture.getTransformMatrix(matrix);
-                sink.onFrame(info.presentationTimeUs, matrix);
-                decoder.releaseOutputBuffer(outIdx, false);
+                sink.onFrame(ptsUs, matrix);
             }
         }
     }
