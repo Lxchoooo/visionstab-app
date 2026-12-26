@@ -54,7 +54,7 @@ public class MainActivity extends Activity {
     private String latestVideoName;
     private Uri selectedVideoUri;
     private String selectedVideoName;
-    private volatile boolean running;
+    private static volatile boolean running;
     private Uri pendingOutputUri;
 
     @Override

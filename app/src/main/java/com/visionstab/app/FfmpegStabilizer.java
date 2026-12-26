@@ -51,8 +51,9 @@ public class FfmpegStabilizer {
     public static void stabilize(Context ctx, Uri inputUri, Uri outputUri, Progress progress)
             throws Exception {
         File cache = ctx.getCacheDir();
-        File workDir = new File(cache, "stabwork");
-        if (!workDir.exists()) workDir.mkdirs();
+        File workDir = new File(cache, "stabwork_" + System.currentTimeMillis()
+                + "_" + (int) (Math.random() * 100000));
+        workDir.mkdirs();
         File inputFile = new File(workDir, "input.mp4");
         File transformsFile = new File(workDir, "transforms.trf");
         File outputFile = new File(workDir, "output.mp4");
@@ -120,6 +121,7 @@ public class FfmpegStabilizer {
             deleteQuietly(inputFile);
             deleteQuietly(transformsFile);
             deleteQuietly(outputFile);
+            try { workDir.delete(); } catch (Throwable ignored) {}
         }
     }
 
