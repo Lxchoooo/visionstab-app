@@ -94,13 +94,13 @@ public class FfmpegStabilizer {
             try {
                 double fpsValue = queryFps(ctx, inputUri);
                 if (fpsValue > 0) {
-                    smoothing = (int) Math.round(fpsValue * 1.2);
+                    smoothing = (int) Math.round(fpsValue * 1.0);
                     if (smoothing < 15) smoothing = 15;
-                    if (smoothing > 60) smoothing = 60;
+                    if (smoothing > 45) smoothing = 45;
                 }
             } catch (Throwable ignored) {}
             pass2.add("vidstabtransform=input=" + transformsFile.getAbsolutePath()
-                    + ":smoothing=" + smoothing + ":optzoom=2");
+                    + ":smoothing=" + smoothing + ":optzoom=1:zoom=1.08");
             pass2.add("-c:v");
             pass2.add("libx264");
             pass2.add("-preset");
