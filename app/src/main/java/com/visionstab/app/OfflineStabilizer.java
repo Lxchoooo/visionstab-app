@@ -206,30 +206,20 @@ public class OfflineStabilizer {
             final float[] compY = new float[frameCount];
             final float[] compR = new float[frameCount];
             float[] zoomRaw = new float[frameCount];
-            float[] marginNeed = new float[frameCount];
             for (int i = 0; i < frameCount; i++) {
                 compX[i] = clamp(smX[i] - posX[i], MAX_SHIFT);
                 compY[i] = clamp(smY[i] - posY[i], MAX_SHIFT);
                 compR[i] = clamp(smA[i] - posA[i], MAX_ROT);
-                // vidstab-style optzoom margin: rotation displaces the
-                // corners by up to |rot| * 0.71 (half-diagonal), and it
-                // adds to the translation instead of taking the max.
-                marginNeed[i] = Math.max(Math.abs(compX[i]), Math.abs(compY[i]))
-                        + 0.71f * Math.abs(compR[i]) + 0.012f;
+                // v4 zoom formula (window-max optzoom pumped zoom on
+                // small movements and made jitter worse; reverted).
+                float need = Math.max(Math.max(Math.abs(compX[i]), Math.abs(compY[i])),
+                        Math.abs(compR[i]) * 0.7f);
+                zoomRaw[i] = clampRange(1f - 2f * need * 1.2f, 0.80f, 0.97f);
             }
-            int zoomWindow = Math.max(1, fps / 2);
-            for (int i = 0; i < frameCount; i++) {
-                float need = 0f;
-                for (int k = Math.max(0, i - zoomWindow);
-                        k <= Math.min(frameCount - 1, i + zoomWindow); k++) {
-                    if (marginNeed[k] > need) need = marginNeed[k];
-                }
-                zoomRaw[i] = clampRange(1f - 2f * need * 1.15f, 0.78f, 0.97f);
-            }
-            float[] zoomSm = gaussianSmooth(zoomRaw, Math.max(2.0, fps * 0.4));
+            float[] zoomSm = gaussianSmooth(zoomRaw, Math.max(2.0, fps * 0.5));
             final float[] zoomInv = new float[frameCount];
             for (int i = 0; i < frameCount; i++) {
-                zoomInv[i] = clampRange(zoomSm[i], 0.78f, 0.98f);
+                zoomInv[i] = clampRange(zoomSm[i], 0.80f, 0.98f);
             }
 
             // ================= Pass 2: render + encode =================
@@ -405,15 +395,17 @@ public class OfflineStabilizer {
 
     private static float[] flipOnlyMatrix(float[] m) {
         // Remove the rotation component of the SurfaceTexture matrix,
-        // keeping flip + crop scale: A' = A * R(theta)^T where theta is
+        // keeping flip + crop scale: A' = R(theta)^T * A where theta is
         // the angle of A's first column. Translation is preserved.
         double a00 = m[0], a10 = m[1], a01 = m[4], a11 = m[5];
         double theta = Math.atan2(a10, a00);
         double c = Math.cos(theta), s = Math.sin(theta);
-        double b00 = a00 * c + a01 * (-s);
-        double b01 = a00 * s + a01 * c;
-        double b10 = a10 * c + a11 * (-s);
-        double b11 = a10 * s + a11 * c;
+        // B = R(theta)^T * A (validated by SSIM against the original
+        // coded frame; A * R^T came out rotated 180 degrees).
+        double b00 = c * a00 + s * a10;
+        double b01 = c * a01 + s * a11;
+        double b10 = -s * a00 + c * a10;
+        double b11 = -s * a01 + c * a11;
         float[] out = {
                 1f, 0f, 0f, 0f,
                 0f, 1f, 0f, 0f,
