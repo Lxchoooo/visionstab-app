@@ -106,6 +106,7 @@ public class GridStabilizer {
             long durationUs = queryDurationUs(ctx, inputUri);
             double srcFps = queryFps(ctx, inputUri);
             double effFps = srcFps > 0 ? srcFps : 30.0;
+            double intervalSec = 1.0 / effFps;
             int rotation = readRotation(ctx, inputUri);
 
             int level = FfmpegStabilizer.stabLevel;
@@ -135,7 +136,12 @@ public class GridStabilizer {
             final boolean[] probeSet = {false};
             final Estimator est = new Estimator();
             final int[] pass1Frames = {0};
+            final long[] pass1Pts = {0, 0};
+            final int[] pass1Count = {0};
             runDecoder(decoder1, extractor1, st1, cbHandler, (ptsUs, m) -> {
+                if (pass1Count[0] == 0) pass1Pts[0] = ptsUs;
+                pass1Pts[1] = ptsUs;
+                pass1Count[0]++;
                 if (!probeSet[0]) {
                     System.arraycopy(m, 0, probeMatrix, 0, 16);
                     float[] fm = flipOnlyMatrix(probeMatrix);
@@ -158,6 +164,9 @@ public class GridStabilizer {
             st1.release();
             st1 = null;
 
+            if (pass1Count[0] > 1 && pass1Pts[1] > pass1Pts[0]) {
+                intervalSec = ((pass1Pts[1] - pass1Pts[0]) / 1e6) / (pass1Count[0] - 1);
+            }
             List<double[]> stepList = est.steps;
             int frameCount = stepList.size();
             if (frameCount < 2) throw new IllegalStateException("too few frames: " + frameCount);
@@ -180,7 +189,7 @@ public class GridStabilizer {
             // ================= Path smoothing =================
             report(progress, "Suavizando trayectoria", 45);
             PathSmoother.Correction correction = PathSmoother.correct(
-                    steps, 1.0 / effFps, aspect, sigmaSec, maxZoom, false, false);
+                    steps, intervalSec, aspect, sigmaSec, maxZoom, false, false);
             final double[][] maps = correction.maps;
             Log.i(TAG, "grid path zoom=" + correction.zoom + " needed=" + correction.needed
                     + " shake=" + correction.shake);
@@ -224,17 +233,35 @@ public class GridStabilizer {
             int bitrate = videoFormat2.containsKey(MediaFormat.KEY_BIT_RATE)
                     ? videoFormat2.getInteger(MediaFormat.KEY_BIT_RATE) : 10_000_000;
             if (bitrate <= 0) bitrate = 10_000_000;
-            int fpsInt = (int) Math.max(1, Math.round(effFps));
+            int fpsInt = (int) Math.max(1, Math.round(1.0 / intervalSec));
+            // Byte-buffer (NV12) input instead of an encoder input
+            // surface: the Qualcomm VENC on this device dies on the
+            // first surface buffer (streamon / dev_empty_buf in
+            // logcat), while YUV420 byte input is portable.
             MediaFormat encFormat = MediaFormat.createVideoFormat("video/avc", outW, outH);
             encFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             encFormat.setInteger(MediaFormat.KEY_FRAME_RATE, fpsInt);
             encFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
             encFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
             encoder = MediaCodec.createEncoderByType("video/avc");
             encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            encoderSurface = encoder.createInputSurface();
             encoder.start();
+            MediaFormat negotiated = encoder.getInputFormat();
+            int negotiatedFormat = negotiated.containsKey(MediaFormat.KEY_COLOR_FORMAT)
+                    ? negotiated.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+                    : MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar;
+            boolean planarInput = negotiatedFormat
+                    == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar;
+            final int encStride = Math.max(outW,
+                    negotiated.getInteger(MediaFormat.KEY_STRIDE, outW));
+            final int encSliceH = Math.max(outH,
+                    negotiated.getInteger(MediaFormat.KEY_SLICE_HEIGHT, outH));
+            final boolean fPlanar = planarInput;
+            Log.i(TAG, "grid encoder (byte-input) " + outW + "x" + outH
+                    + " fps=" + fpsInt + " bitrate=" + bitrate
+                    + " format=" + negotiatedFormat + " planar=" + planarInput
+                    + " stride=" + encStride + " sliceH=" + encSliceH);
 
             tex2 = gl.createOesTexture();
             st2 = new SurfaceTexture(tex2);
@@ -243,20 +270,23 @@ public class GridStabilizer {
             decoder2.configure(videoFormat2, surface2, null, 0);
             decoder2.start();
 
-            gl.makeCurrentForWindow(encoderSurface);
+            gl.createOutputTarget(outW, outH);
             EncoderPump pump = new EncoderPump(encoder, muxer, audioExtractor, muxAudioTrack);
             final int[] pass2Frames = {0};
             final GlWarp glPass2 = gl;
             final int fTex2 = tex2;
             final float aspectF = (float) aspect;
+            final int encW = outW;
+            final int encH = outH;
+            final MediaCodec fEncoder = encoder;
             runDecoder(decoder2, extractor2, st2, cbHandler, (ptsUs, m) -> {
                 int idx = Math.min(pass2Frames[0], maps.length - 1);
                 double[] mp = maps[idx];
+                glPass2.bindOutputFramebuffer();
                 glPass2.draw(fTex2, flipMatrix, mp[0], mp[1], mp[2], mp[3], aspectF);
-                EGLExt.eglPresentationTimeANDROID(glPass2.display, glPass2.windowSurface, ptsUs * 1000L);
-                if (!EGL14.eglSwapBuffers(glPass2.display, glPass2.windowSurface)) {
-                    throw new IllegalStateException("eglSwapBuffers failed");
-                }
+                byte[] nv12 = rgbaToYuv420(glPass2.readFrameRGBA(), encW, encH,
+                        encStride, encSliceH, fPlanar);
+                queueEncoderFrame(fEncoder, nv12, ptsUs, pump);
                 pass2Frames[0]++;
                 pump.pump(false);
                 if ((pass2Frames[0] % 15) == 0) {
@@ -265,7 +295,6 @@ public class GridStabilizer {
                 }
             });
 
-            gl.makeCurrentDummy();
             releaseQuietly(decoder2);
             decoder2 = null;
             releaseQuietly(surface2);
@@ -317,6 +346,80 @@ public class GridStabilizer {
             if (gl != null) gl.destroy();
             cbThread.quitSafely();
         }
+    }
+
+    /**
+     * Converts bottom-up RGBA8888 to a YUV420 frame honouring the
+     * encoder's negotiated layout (BT601 limited range, chroma
+     * from the top-left pixel of each 2x2 block). Width and height
+     * must be even; stride/sliceHeight come from the encoder input
+     * format (tight when they match w/h).
+     */
+    private static byte[] rgbaToYuv420(byte[] rgba, int w, int h,
+                                       int stride, int sliceH, boolean planar) {
+        int lumaSize = stride * sliceH;
+        byte[] frame = new byte[planar ? lumaSize + stride * sliceH / 2
+                : lumaSize * 3 / 2];
+        for (int row = 0; row < h; row++) {
+            int srcBase = (h - 1 - row) * w * 4;
+            int dstBase = row * stride;
+            for (int x = 0; x < w; x++) {
+                int si = srcBase + x * 4;
+                int r = rgba[si] & 0xff;
+                int g = rgba[si + 1] & 0xff;
+                int b = rgba[si + 2] & 0xff;
+                int y = 16 + ((66 * r + 129 * g + 25 * b + 128) >> 8);
+                frame[dstBase + x] = (byte) (y < 16 ? 16 : (y > 235 ? 235 : y));
+            }
+        }
+        int chromaW = w / 2;
+        int chromaRows = h / 2;
+        int uPlane = lumaSize;
+        int vPlane = planar ? lumaSize + stride * sliceH / 4 : 0;
+        for (int row = 0; row < chromaRows; row++) {
+            int srcBase = (h - 1 - row * 2) * w * 4;
+            for (int x = 0; x < chromaW; x++) {
+                int si = srcBase + x * 8;
+                int r = rgba[si] & 0xff;
+                int g = rgba[si + 1] & 0xff;
+                int b = rgba[si + 2] & 0xff;
+                int u = 128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8);
+                int v = 128 + ((112 * r - 94 * g - 18 * b + 128) >> 8);
+                byte ub = (byte) (u < 16 ? 16 : (u > 240 ? 240 : u));
+                byte vb = (byte) (v < 16 ? 16 : (v > 240 ? 240 : v));
+                if (planar) {
+                    int planeStride = stride / 2;
+                    frame[uPlane + row * planeStride + x] = ub;
+                    frame[vPlane + row * planeStride + x] = vb;
+                } else {
+                    int di = uPlane + row * stride + x * 2;
+                    frame[di] = ub;
+                    frame[di + 1] = vb;
+                }
+            }
+        }
+        return frame;
+    }
+
+    private static void queueEncoderFrame(MediaCodec encoder, byte[] nv12,
+                                          long ptsUs, EncoderPump pump) {
+        for (int attempt = 0; attempt < 20; attempt++) {
+            int inIdx = encoder.dequeueInputBuffer(10000);
+            if (inIdx < 0) {
+                pump.pump(false);
+                continue;
+            }
+            ByteBuffer inBuf = encoder.getInputBuffers()[inIdx];
+            if (nv12.length > inBuf.capacity()) {
+                throw new IllegalStateException("encoder input buffer too small: frameBytes="
+                        + nv12.length + " capacity=" + inBuf.capacity());
+            }
+            inBuf.clear();
+            inBuf.put(nv12);
+            encoder.queueInputBuffer(inIdx, 0, nv12.length, ptsUs, 0);
+            return;
+        }
+        throw new IllegalStateException("encoder input queue stuck (no input buffer)");
     }
 
     private static void report(Progress p, String stage, int percent) {
@@ -488,7 +591,14 @@ public class GridStabilizer {
             if (eos) return;
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             while (true) {
-                int idx = encoder.dequeueOutputBuffer(info, blocking ? 10000 : 0);
+                int idx;
+                try {
+                    idx = encoder.dequeueOutputBuffer(info, blocking ? 10000 : 0);
+                } catch (IllegalStateException e) {
+                    eos = true;
+                    throw new IllegalStateException("encoder died during pump: "
+                            + e.getMessage(), e);
+                }
                 if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     MediaFormat format = encoder.getOutputFormat();
                     videoTrack = muxer.addTrack(format);
@@ -803,6 +913,11 @@ public class GridStabilizer {
         private int trackFbo;
         private int trackTex;
         private ByteBuffer readBuffer;
+        private int outFbo;
+        private int outTex;
+        private int outW;
+        private int outH;
+        private ByteBuffer frameBuffer;
 
         void init() {
             display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
@@ -923,6 +1038,52 @@ public class GridStabilizer {
                 }
             }
             return gray;
+        }
+
+        void createOutputTarget(int w, int h) {
+            outW = w;
+            outH = h;
+            int[] tex = new int[1];
+            GLES20.glGenTextures(1, tex, 0);
+            outTex = tex[0];
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, outTex);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h,
+                    0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+            int[] fb = new int[1];
+            GLES20.glGenFramebuffers(1, fb, 0);
+            outFbo = fb[0];
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outFbo);
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                    GLES20.GL_TEXTURE_2D, outTex, 0);
+            int status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER);
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                throw new IllegalStateException("output FBO incomplete: "
+                        + Integer.toHexString(status));
+            }
+            frameBuffer = ByteBuffer.allocateDirect(w * h * 4);
+        }
+
+        void bindOutputFramebuffer() {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outFbo);
+            GLES20.glViewport(0, 0, outW, outH);
+            GLES20.glClearColor(0f, 0f, 0f, 1f);
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+        }
+
+        /** Raw RGBA readback, bottom-up rows (glReadPixels order). */
+        byte[] readFrameRGBA() {
+            frameBuffer.position(0);
+            GLES20.glReadPixels(0, 0, outW, outH, GLES20.GL_RGBA,
+                    GLES20.GL_UNSIGNED_BYTE, frameBuffer);
+            byte[] rgba = new byte[outW * outH * 4];
+            frameBuffer.position(0);
+            frameBuffer.get(rgba);
+            return rgba;
         }
 
         void makeCurrentForWindow(Surface surface) {
