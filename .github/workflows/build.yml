@@ -81,7 +81,7 @@ jobs:
           cd "$WORK"
           git clone https://github.com/georgmartius/vid.stab.git vidstab
           git -C vidstab checkout e2445c4081658318223762a696eb1c645c2d7168
-          cmake -B vidstab-build -S vidstab -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/26.1.10909125/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_INSTALL_PREFIX="$WORK/vidstab-install" -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DUSE_OMP=OFF -DSSE2_FOUND=FALSE
+          cmake -B vidstab-build -S vidstab -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/26.1.10909125/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_INSTALL_PREFIX="$WORK/vidstab-install" -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DUSE_OMP=ON -DSSE2_FOUND=FALSE
           cmake --build vidstab-build -j4
           cmake --install vidstab-build
           git clone --depth 1 --branch release/6.1 https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
@@ -90,9 +90,10 @@ jobs:
           pkg-config --modversion vidstab x264
           pkg-config --cflags --libs vidstab
           cat "$WORK/vidstab-install/lib/pkgconfig/vidstab.pc"
-          ./configure --target-os=linux --arch=aarch64 --cpu=armv8-a --cross-prefix=aarch64-linux-android- --sysroot="$TC/sysroot" --enable-cross-compile --cc="$TC/bin/aarch64-linux-android28-clang" --cxx="$TC/bin/aarch64-linux-android28-clang++" --enable-gpl --enable-libx264 --enable-libvidstab --disable-doc --disable-ffplay --disable-avdevice --disable-network --extra-cflags="-I$WORK/x264-install/include -I$WORK/vidstab-install/include -O2" --extra-ldflags="-L$WORK/x264-install/lib -L$WORK/vidstab-install/lib" || { echo "=== ffbuild/config.log (tail) ==="; tail -150 ffbuild/config.log; exit 1; }
+          ./configure --target-os=linux --arch=aarch64 --cpu=armv8-a --cross-prefix=aarch64-linux-android- --sysroot="$TC/sysroot" --enable-cross-compile --cc="$TC/bin/aarch64-linux-android28-clang" --cxx="$TC/bin/aarch64-linux-android28-clang++" --enable-gpl --enable-libx264 --enable-libvidstab --disable-doc --disable-ffplay --disable-avdevice --disable-network --extra-cflags="-I$WORK/x264-install/include -I$WORK/vidstab-install/include -O2 -fopenmp=libomp" --extra-ldflags="-L$WORK/x264-install/lib -L$WORK/vidstab-install/lib -fopenmp=libomp -static-libomp" || { echo "=== ffbuild/config.log (tail) ==="; tail -150 ffbuild/config.log; exit 1; }
           make -j4 ffmpeg
           cp ffmpeg "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmegexec.so"
+          readelf -d "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmegexec.so" | grep NEEDED || true
           ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
 
       - name: Build debug APK

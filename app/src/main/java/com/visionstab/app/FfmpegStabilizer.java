@@ -90,19 +90,42 @@ public class FfmpegStabilizer {
             pass2.add("-i");
             pass2.add(inputFile.getAbsolutePath());
             pass2.add("-vf");
+            int smoothing = 30;
+            try {
+                double fpsValue = queryFps(ctx, inputUri);
+                if (fpsValue > 0) {
+                    smoothing = (int) Math.round(fpsValue * 1.2);
+                    if (smoothing < 15) smoothing = 15;
+                    if (smoothing > 60) smoothing = 60;
+                }
+            } catch (Throwable ignored) {}
             pass2.add("vidstabtransform=input=" + transformsFile.getAbsolutePath()
-                    + ":smoothing=30:optzoom=2");
+                    + ":smoothing=" + smoothing + ":optzoom=2");
             pass2.add("-c:v");
             pass2.add("libx264");
             pass2.add("-preset");
-            pass2.add("veryfast");
+            pass2.add("superfast");
             pass2.add("-crf");
             pass2.add("18");
             pass2.add("-c:a");
             pass2.add("copy");
             pass2.add(outputFile.getAbsolutePath());
-            runFfmpeg(ffDir, ffmpeg, ld, pass2,
-                    "Estabilizando (pasada 2/2)", 45, 54, durationUs, progress);
+            try {
+                runFfmpeg(ffDir, ffmpeg, ld, pass2,
+                        "Estabilizando (pasada 2/2)", 45, 54, durationUs, progress);
+            } catch (Throwable firstFailure) {
+                // Audio stream-copy fails when the source audio codec
+                // cannot live in an MP4 container (e.g. Opus in WebM).
+                // Retry once re-encoding audio to AAC.
+                Log.w(TAG, "pass2 with audio copy failed, retrying with AAC: " + firstFailure);
+                List<String> pass2b = new ArrayList<>(pass2);
+                int copyIdx = pass2b.indexOf("copy");
+                pass2b.set(copyIdx, "aac");
+                pass2b.add(pass2b.size() - 1, "-b:a");
+                pass2b.add(pass2b.size() - 1, "160k");
+                runFfmpeg(ffDir, ffmpeg, ld, pass2b,
+                        "Estabilizando (audio AAC)", 45, 54, durationUs, progress);
+            }
 
             report(progress, "Guardando en la galeria", 99);
             if (!outputFile.exists() || outputFile.length() == 0) {
@@ -229,6 +252,19 @@ public class FfmpegStabilizer {
             return (long) (((h * 3600) + (m * 60) + s) * 1_000_000.0);
         } catch (Throwable t) {
             return -1;
+        }
+    }
+
+    private static double queryFps(Context ctx, Uri uri) {
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        try {
+            retriever.setDataSource(ctx, uri);
+            String v = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE);
+            return v != null ? Double.parseDouble(v) : 0.0;
+        } catch (Throwable t) {
+            return 0.0;
+        } finally {
+            try { retriever.release(); } catch (Throwable ignored) {}
         }
     }
 
