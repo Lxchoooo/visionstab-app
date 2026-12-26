@@ -601,12 +601,12 @@ public class GridStabilizer {
             if (count < 10) return null;
             float medX = median(dxs, count);
             float medY = median(dys, count);
-            double[] fit = fitSimilarity(dxs, dys, sads, cxs, cys, count, medX, medY, 2.5);
+            double[] fit = fitSimilarity(dxs, dys, sads, cxs, cys, count, medX, medY, 2.5f);
             if (fit == null) return null;
             // Trim and refit once against the similarity residuals.
             double maxResid = fitResiduals(dxs, dys, cxs, cys, count, fit);
             if (maxResid > 2.0) {
-                double[] fit2 = fitSimilarity(dxs, dys, sads, cxs, cys, count, medX, medY, 2.5, fit);
+                double[] fit2 = fitSimilarity(dxs, dys, sads, cxs, cys, count, medX, medY, 2.5f, fit);
                 if (fit2 != null) fit = fit2;
             }
             double a = fit[0], b = fit[1];
