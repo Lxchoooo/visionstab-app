@@ -188,7 +188,8 @@ public class OfflineStabilizer {
             Log.i(TAG, "matrixRotated=" + matrixRotated + " out=" + outW + "x" + outH
                     + " hintDeg=" + hintDeg
                     + " m0=" + probeMatrix[0] + " m1=" + probeMatrix[1]
-                    + " m4=" + probeMatrix[4] + " m5=" + probeMatrix[5]);
+                    + " m4=" + probeMatrix[4] + " m5=" + probeMatrix[5]
+                    + " t=" + probeMatrix[12] + "," + probeMatrix[13]);
             Log.i(TAG, "flipMatrix=" + flipMatrix[0] + "," + flipMatrix[1] + ","
                     + flipMatrix[4] + "," + flipMatrix[5]);
 
@@ -307,15 +308,17 @@ public class OfflineStabilizer {
             st2.release();
             st2 = null;
 
+            boolean eosSignaled = false;
             try {
                 int eosIdx = encoder.dequeueInputBuffer(10000);
                 if (eosIdx >= 0) {
                     encoder.queueInputBuffer(eosIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                    eosSignaled = true;
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "encoder EOS signal failed: " + t);
             }
-            pump.pumpUntilEos();
+            pump.pumpUntilEos(eosSignaled ? 15000 : 3000);
             muxerStarted = pump.started;
             pump.drainAudio(Long.MAX_VALUE);
             report(progress, "Guardando archivo", 99);
@@ -421,8 +424,13 @@ public class OfflineStabilizer {
         out[1] = (float) b10;
         out[4] = (float) b01;
         out[5] = (float) b11;
-        out[12] = m[12];
-        out[13] = m[13];
+        // Keep the center mapping (rotation-about-center semantics):
+        // t' = t + (A - A') * c, preserving only the crop offset that
+        // was already in t. Preserving t verbatim shifts sampling by
+        // up to half the texture, into the padding region.
+        double cx = 0.5, cy = 0.5;
+        out[12] = (float) (m[12] + (a00 - b00) * cx + (a01 - b01) * cy);
+        out[13] = (float) (m[13] + (a10 - b10) * cx + (a11 - b11) * cy);
         return out;
     }
 
@@ -571,8 +579,8 @@ public class OfflineStabilizer {
             }
         }
 
-        void pumpUntilEos() {
-            long deadline = System.currentTimeMillis() + 15000;
+        void pumpUntilEos(long timeoutMs) {
+            long deadline = System.currentTimeMillis() + timeoutMs;
             while (!eos && System.currentTimeMillis() < deadline) {
                 pump(true);
             }
