@@ -28,17 +28,17 @@ import java.util.List;
  *      (smoothing=30) + optzoom crop, re-encode with libx264 and the
  *      original audio copied (stream copy).
  *
- * The arm64 glibc FFmpeg binary and its runtime libraries ship in the
- * APK assets (fetched by CI from BtbN FFmpeg-Builds + Debian glibc),
- * are extracted to the cache dir on first use, and are executed via
- * the extracted ld-linux loader, exactly like the Termux setup.
+ * The arm64 glibc FFmpeg binary and its runtime libraries ship as
+ * jniLibs native libraries (fetched by CI from BtbN FFmpeg-Builds +
+ * Debian glibc, extractNativeLibs=true) and are executed via the
+ * extracted ld-linux loader from nativeLibraryDir, exactly like the
+ * Termux setup (exec from the cache dir is denied on Android 14).
  */
 public class FfmpegStabilizer {
 
     private static final String TAG = "VisionStabApp";
-    private static final String ASSET_DIR = "ffbin";
-    private static final String FFMPEG_BIN = "ffmpeg";
-    private static final String LD_LINUX = "ld-linux-aarch64.so.1";
+    private static final String FFMPEG_BIN = "libffmegexec.so";
+    private static final String LD_LINUX = "libldlinux.so";
 
     public interface Progress {
         void onProgress(String stage, int percent);
@@ -54,9 +54,10 @@ public class FfmpegStabilizer {
         File outputFile = new File(workDir, "output.mp4");
         try {
             report(progress, "Preparando FFmpeg (la primera vez tarda)", 1);
-            File ffDir = extractFfmpeg(ctx, cache);
-            File ffmpeg = new File(ffDir, FFMPEG_BIN);
-            File ld = new File(ffDir, LD_LINUX);
+            File nativeDir = new File(ctx.getApplicationInfo().nativeLibraryDir);
+            File ffDir = resolveFfmpeg(ctx, cache);
+            File ffmpeg = new File(nativeDir, FFMPEG_BIN);
+            File ld = new File(nativeDir, LD_LINUX);
             if (!ffmpeg.canExecute() || !ld.canExecute()) {
                 Log.w(TAG, "ffmpeg canExecute=" + ffmpeg.canExecute()
                         + " ld canExecute=" + ld.canExecute());
@@ -118,39 +119,50 @@ public class FfmpegStabilizer {
         }
     }
 
-    private static File extractFfmpeg(Context ctx, File cache) throws IOException {
-        File dir = new File(cache, ASSET_DIR);
-        if (!dir.exists()) dir.mkdirs();
-        AssetManager assets = ctx.getAssets();
-        String[] names = assets.list(ASSET_DIR);
-        if (names == null || names.length == 0) {
-            throw new IllegalStateException("ffmpeg assets missing (build without CI fetch step?)");
+    private static File resolveFfmpeg(Context ctx, File cache) throws IOException {
+        // The ffmpeg binary and ld-linux ship as native libraries
+        // (jniLibs, extractNativeLibs=true): Android refuses execve
+        // from the cache dir (error=13), but nativeLibraryDir is the
+        // sanctioned location for executable code. The runtime libs
+        // keep lib*.so jniLibs names; here we expose them under their
+        // DT_NEEDED names via symlinks so ld-linux finds them.
+        File nativeDir = new File(ctx.getApplicationInfo().nativeLibraryDir);
+        File ffmpeg = new File(nativeDir, FFMPEG_BIN);
+        File ld = new File(nativeDir, LD_LINUX);
+        if (!ffmpeg.exists() || !ld.exists()) {
+            throw new IllegalStateException("native ffmpeg libs missing in "
+                    + nativeDir.getAbsolutePath()
+                    + " (build without CI fetch step?)");
         }
-        for (String name : names) {
-            File dest = new File(dir, name);
-            long expected = -1;
+        File linkDir = new File(cache, "glibclinks");
+        if (!linkDir.exists()) linkDir.mkdirs();
+        String[][] links = {
+                {"libc.so.6", "libglibc.so"},
+                {"libm.so.6", "libglibm.so"},
+                {"libdl.so.2", "libglibdl.so"},
+                {"libpthread.so.0", "libglibpthread.so"},
+                {"librt.so.1", "libglibrt.so"},
+                {"libresolv.so.2", "libglibresolv.so"},
+                {"libgcc_s.so.1", "libglibgccs.so"},
+        };
+        for (String[] pair : links) {
+            File link = new File(linkDir, pair[0]);
+            File target = new File(nativeDir, pair[1]);
+            if (!target.exists()) continue;
             try {
-                android.content.res.AssetFileDescriptor afd = assets.openFd(ASSET_DIR + "/" + name);
-                expected = afd.getLength();
-                afd.close();
-            } catch (IOException ignored) {
+                if (link.exists() || java.nio.file.Files.isSymbolicLink(link.toPath())) {
+                    link.delete();
+                }
+                android.system.Os.symlink(target.getAbsolutePath(), link.getAbsolutePath());
+            } catch (Throwable t) {
+                Log.w(TAG, "symlink " + pair[0] + " failed, copying: " + t);
+                try (InputStream in = new FileInputStream(target);
+                     OutputStream out = new FileOutputStream(link)) {
+                    copyStream(in, out);
+                }
             }
-            if (dest.exists() && expected >= 0 && dest.length() == expected) {
-                continue;
-            }
-            Log.i(TAG, "extracting asset " + name + " (" + expected + " bytes)");
-            try (InputStream in = assets.open(ASSET_DIR + "/" + name);
-                 OutputStream out = new FileOutputStream(dest)) {
-                copyStream(in, out);
-            }
-            dest.setReadable(true);
-            dest.setExecutable(true);
         }
-        File ffmpeg = new File(dir, FFMPEG_BIN);
-        File ld = new File(dir, LD_LINUX);
-        ffmpeg.setExecutable(true);
-        ld.setExecutable(true);
-        return dir;
+        return linkDir;
     }
 
     private static void runFfmpeg(File glibcDir, File ffmpeg, File ld, List<String> args,

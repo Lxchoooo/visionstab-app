@@ -1,4 +1,4 @@
-app/src/main/assets/ffbin/
+app/src/main/jniLibs/
 *.apk
 /build/
 app/build/
