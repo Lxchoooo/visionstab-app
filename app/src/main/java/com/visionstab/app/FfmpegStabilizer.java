@@ -78,7 +78,7 @@ public class FfmpegStabilizer {
             pass1.add("-i");
             pass1.add(inputFile.getAbsolutePath());
             pass1.add("-vf");
-            pass1.add("vidstabdetect=result=" + transformsFile.getAbsolutePath() + ":mincontrast=0.15");
+            pass1.add("vidstabdetect=result=" + transformsFile.getAbsolutePath() + ":mincontrast=0.15:shakiness=8");
             pass1.add("-f");
             pass1.add("null");
             pass1.add("-");
@@ -94,13 +94,13 @@ public class FfmpegStabilizer {
             try {
                 double fpsValue = queryFps(ctx, inputUri);
                 if (fpsValue > 0) {
-                    smoothing = (int) Math.round(fpsValue * 2.4);
+                    smoothing = (int) Math.round(fpsValue * 3.6);
                     if (smoothing < 30) smoothing = 30;
-                    if (smoothing > 90) smoothing = 90;
+                    if (smoothing > 120) smoothing = 120;
                 }
             } catch (Throwable ignored) {}
             pass2.add("vidstabtransform=input=" + transformsFile.getAbsolutePath()
-                    + ":smoothing=" + smoothing + ":optzoom=1:zoom=1.12");
+                    + ":smoothing=" + smoothing + ":optzoom=1:zoom=1.15");
             pass2.add("-c:v");
             pass2.add("libx264");
             pass2.add("-preset");
