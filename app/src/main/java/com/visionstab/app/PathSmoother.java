@@ -254,26 +254,27 @@ public final class PathSmoother {
                 (s[1] * s[2] - s[0] * s[3]) / d};
     }
 
-    /** Least zoom at which map keeps the whole picture inside the frame. */
+    /**
+     * Least zoom at which map keeps the whole picture inside the
+     * frame, for our folding (final map = map / zoom): every
+     * corner must satisfy |reach + shift| <= half * zoom. (The
+     * previous room-based formula came from an input-side zoom
+     * convention; with output-side folding it grossly overestimated
+     * the needed zoom — e.g. 4.33 instead of 1.77 on the walking
+     * clip, which made the easing strangle the correction — and
+     * could also underestimate, letting samples fall outside the
+     * texture as stretched edge streaks.)
+     */
     public static double zoomNeeded(double[] map, double aspect) {
         double a = map[0], b = map[1], tx = map[2], ty = map[3];
         double hw = aspect / 2.0, hh = 0.5;
         double zoom = 1.0;
         double[][] corners = {{-hw, -hh}, {hw, -hh}, {-hw, hh}, {hw, hh}};
         for (double[] c : corners) {
-            double x = a * c[0] - b * c[1];
-            double y = b * c[0] + a * c[1];
-            double[][] axes = {{x, tx, hw}, {y, ty, hh}};
-            for (double[] ax : axes) {
-                double reach = ax[0], shift = ax[1], half = ax[2];
-                double room = reach > 0.0 ? half - shift : half + shift;
-                if (Math.abs(reach) <= 1e-12) {
-                    if (Math.abs(shift) > half) return Double.POSITIVE_INFINITY;
-                    continue;
-                }
-                if (room <= 0.0) return Double.POSITIVE_INFINITY;
-                zoom = Math.max(zoom, Math.abs(reach) / room);
-            }
+            double x = a * c[0] - b * c[1] + tx;
+            double y = b * c[0] + a * c[1] + ty;
+            zoom = Math.max(zoom, Math.abs(x) / hw);
+            zoom = Math.max(zoom, Math.abs(y) / hh);
         }
         return zoom;
     }
