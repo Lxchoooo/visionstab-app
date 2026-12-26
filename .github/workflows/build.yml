@@ -1,0 +1,70 @@
+name: Build VisionStab APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.5"
+          cache-cleanup: never
+
+      - name: Restore or generate fixed signing key
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release download signing-key -R ${{ github.repository }} -p debug.keystore -D . --clobber; then
+            echo "Restored fixed signing key from release asset"
+          else
+            keytool -genkeypair -v -keystore debug.keystore -alias AndroidDebugKey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated new signing key, saving it to the signing-key release"
+            gh release create signing-key debug.keystore -R ${{ github.repository }} --title "Signing key (temporary)" --notes "Temporary fixed debug signing key for VisionStab CI builds. Anyone can download it; do not use for production signing." --prerelease || echo "WARNING: could not save signing key release; signature will change next run"
+          fi
+          echo "Keystore after restore/generate:"
+          ls -l debug.keystore
+          sha256sum debug.keystore
+          keytool -list -keystore debug.keystore -storepass android 2>/dev/null | grep -i SHA256 || true
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --no-build-cache
+      - name: Publish preview release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: debug-${{ github.run_id }}
+          name: VisionStab debug ${{ github.run_id }}
+          files: app/build/outputs/apk/debug/*.apk
+          draft: false
+          prerelease: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: VisionStab-debug
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 30
