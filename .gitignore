@@ -1,11 +1,6 @@
-*.iml
+app/src/main/assets/ffbin/
+*.apk
+/build/
+app/build/
 .gradle/
 local.properties
-/.idea/
-build/
-app/build/
-captures/
-.externalNativeBuild/
-.cxx/
-debug.keystore
-*.jks

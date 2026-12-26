@@ -49,6 +49,30 @@ jobs:
           sha256sum debug.keystore
           keytool -list -keystore debug.keystore -storepass android 2>/dev/null | grep -i SHA256 || true
 
+      - name: Fetch FFmpeg + glibc into app assets
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets/ffbin work
+          cd work
+          curl -L --fail -o ffmpeg.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz"
+          tar -xf ffmpeg.tar.xz
+          cp ffmpeg-master-latest-linuxarm64-gpl/bin/ffmpeg ../app/src/main/assets/ffbin/ffmpeg
+          curl -L --fail -o libc6.deb "https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.41-12+deb13u6_arm64.deb"
+          curl -L --fail -o libgcc.deb "https://deb.debian.org/debian/pool/main/g/gcc-12/libgcc-s1_12.2.0-14+deb12u1_arm64.deb"
+          mkdir -p deb1 deb2
+          (cd deb1 && ar x ../libc6.deb && tar -xf data.tar.xz)
+          (cd deb2 && ar x ../libgcc.deb && tar -xf data.tar.xz)
+          A=../app/src/main/assets/ffbin
+          LD=$(find deb1 -name 'ld-linux-aarch64.so.1' | head -1)
+          if [ -z "$LD" ]; then LD=$(find deb1 -name 'ld-*.so' | head -1); fi
+          cp -L "$LD" "$A/ld-linux-aarch64.so.1"
+          for lib in libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libresolv.so.2; do
+            find deb1 -name "$lib" -exec cp -L {} "$A/" \;
+          done
+          find deb2 -name 'libgcc_s.so.1' -exec cp -L {} "$A/" \;
+          chmod +x "$A/ffmpeg" "$A/ld-linux-aarch64.so.1" || true
+          ls -lh "$A"
+
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon --no-build-cache
       - name: Publish preview release

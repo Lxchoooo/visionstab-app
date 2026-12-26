@@ -251,7 +251,7 @@ public class MainActivity extends Activity {
 
         new Thread(() -> {
             try {
-                OfflineStabilizer.stabilize(MainActivity.this, inputUri, outputUri,
+                FfmpegStabilizer.stabilize(MainActivity.this, inputUri, outputUri,
                         (stage, percent) -> runOnUiThread(() -> {
                             progressBar.setProgress(percent);
                             statusText.setText(stage + " (" + percent + "%)");

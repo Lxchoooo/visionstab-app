@@ -1,0 +1,262 @@
+package com.visionstab.app;
+
+import android.content.Context;
+import android.content.res.AssetManager;
+import android.media.MediaMetadataRetriever;
+import android.net.Uri;
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Literal FFmpeg + libvidstab two-pass stabilization (the same engine
+ * and passes used offline from Termux):
+ *
+ *   1. vidstabdetect: full-resolution motion estimation to a
+ *      transforms file (translation + rotation, subpixel).
+ *   2. vidstabtransform: non-causal trajectory smoothing
+ *      (smoothing=30) + optzoom crop, re-encode with libx264 and the
+ *      original audio copied (stream copy).
+ *
+ * The arm64 glibc FFmpeg binary and its runtime libraries ship in the
+ * APK assets (fetched by CI from BtbN FFmpeg-Builds + Debian glibc),
+ * are extracted to the cache dir on first use, and are executed via
+ * the extracted ld-linux loader, exactly like the Termux setup.
+ */
+public class FfmpegStabilizer {
+
+    private static final String TAG = "VisionStabApp";
+    private static final String ASSET_DIR = "ffbin";
+    private static final String FFMPEG_BIN = "ffmpeg";
+    private static final String LD_LINUX = "ld-linux-aarch64.so.1";
+
+    public interface Progress {
+        void onProgress(String stage, int percent);
+    }
+
+    public static void stabilize(Context ctx, Uri inputUri, Uri outputUri, Progress progress)
+            throws Exception {
+        File cache = ctx.getCacheDir();
+        File workDir = new File(cache, "stabwork");
+        if (!workDir.exists()) workDir.mkdirs();
+        File inputFile = new File(workDir, "input.mp4");
+        File transformsFile = new File(workDir, "transforms.trf");
+        File outputFile = new File(workDir, "output.mp4");
+        try {
+            report(progress, "Preparando FFmpeg (la primera vez tarda)", 1);
+            File ffDir = extractFfmpeg(ctx, cache);
+            File ffmpeg = new File(ffDir, FFMPEG_BIN);
+            File ld = new File(ffDir, LD_LINUX);
+            if (!ffmpeg.canExecute() || !ld.canExecute()) {
+                Log.w(TAG, "ffmpeg canExecute=" + ffmpeg.canExecute()
+                        + " ld canExecute=" + ld.canExecute());
+            }
+
+            report(progress, "Copiando video", 2);
+            copyUriToFile(ctx, inputUri, inputFile);
+            long durationUs = queryDurationUs(ctx, inputUri);
+            Log.i(TAG, "ffmpeg input bytes=" + inputFile.length() + " durationUs=" + durationUs);
+
+            List<String> pass1 = new ArrayList<>();
+            pass1.add("-y");
+            pass1.add("-i");
+            pass1.add(inputFile.getAbsolutePath());
+            pass1.add("-vf");
+            pass1.add("vidstabdetect=result=" + transformsFile.getAbsolutePath());
+            pass1.add("-f");
+            pass1.add("null");
+            pass1.add("-");
+            runFfmpeg(ffDir, ffmpeg, ld, pass1,
+                    "Detectando movimiento (pasada 1/2)", 2, 43, durationUs, progress);
+
+            List<String> pass2 = new ArrayList<>();
+            pass2.add("-y");
+            pass2.add("-i");
+            pass2.add(inputFile.getAbsolutePath());
+            pass2.add("-vf");
+            pass2.add("vidstabtransform=input=" + transformsFile.getAbsolutePath()
+                    + ":smoothing=30:optzoom=2");
+            pass2.add("-c:v");
+            pass2.add("libx264");
+            pass2.add("-preset");
+            pass2.add("fast");
+            pass2.add("-crf");
+            pass2.add("18");
+            pass2.add("-c:a");
+            pass2.add("copy");
+            pass2.add(outputFile.getAbsolutePath());
+            runFfmpeg(ffDir, ffmpeg, ld, pass2,
+                    "Estabilizando (pasada 2/2)", 45, 54, durationUs, progress);
+
+            report(progress, "Guardando en la galeria", 99);
+            if (!outputFile.exists() || outputFile.length() == 0) {
+                throw new IllegalStateException("ffmpeg output missing or empty");
+            }
+            OutputStream out = ctx.getContentResolver().openOutputStream(outputUri, "wt");
+            if (out == null) throw new IllegalStateException("cannot open output uri");
+            try (InputStream in = new FileInputStream(outputFile)) {
+                copyStream(in, out);
+            } finally {
+                out.close();
+            }
+            Log.i(TAG, "ffmpeg output bytes=" + outputFile.length());
+            report(progress, "Listo", 100);
+        } finally {
+            deleteQuietly(inputFile);
+            deleteQuietly(transformsFile);
+            deleteQuietly(outputFile);
+        }
+    }
+
+    private static File extractFfmpeg(Context ctx, File cache) throws IOException {
+        File dir = new File(cache, ASSET_DIR);
+        if (!dir.exists()) dir.mkdirs();
+        AssetManager assets = ctx.getAssets();
+        String[] names = assets.list(ASSET_DIR);
+        if (names == null || names.length == 0) {
+            throw new IllegalStateException("ffmpeg assets missing (build without CI fetch step?)");
+        }
+        for (String name : names) {
+            File dest = new File(dir, name);
+            long expected = -1;
+            try {
+                AssetManager.AssetFileDescriptor afd = assets.openFd(ASSET_DIR + "/" + name);
+                expected = afd.getLength();
+                afd.close();
+            } catch (IOException ignored) {
+            }
+            if (dest.exists() && expected >= 0 && dest.length() == expected) {
+                continue;
+            }
+            Log.i(TAG, "extracting asset " + name + " (" + expected + " bytes)");
+            try (InputStream in = assets.open(ASSET_DIR + "/" + name);
+                 OutputStream out = new FileOutputStream(dest)) {
+                copyStream(in, out);
+            }
+            dest.setReadable(true);
+            dest.setExecutable(true);
+        }
+        File ffmpeg = new File(dir, FFMPEG_BIN);
+        File ld = new File(dir, LD_LINUX);
+        ffmpeg.setExecutable(true);
+        ld.setExecutable(true);
+        return dir;
+    }
+
+    private static void runFfmpeg(File glibcDir, File ffmpeg, File ld, List<String> args,
+                                  String stage, int basePercent, int spanPercent,
+                                  long durationUs, Progress progress) throws Exception {
+        List<String> command = new ArrayList<>();
+        command.add(ld.getAbsolutePath());
+        command.add("--library-path");
+        command.add(glibcDir.getAbsolutePath());
+        command.add(ffmpeg.getAbsolutePath());
+        command.add("-hide_banner");
+        command.addAll(args);
+        Log.i(TAG, "run: " + joinArgs(command));
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.redirectErrorStream(true);
+        Process proc = pb.start();
+        StringBuilder tail = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (tail.length() > 8000) tail.delete(0, 4000);
+                tail.append(line).append('\n');
+                if (durationUs > 0 && line.contains("time=")) {
+                    long tUs = parseTimeUs(line);
+                    if (tUs >= 0) {
+                        int pct = basePercent + (int) (spanPercent * tUs / durationUs);
+                        if (pct > basePercent + spanPercent) pct = basePercent + spanPercent;
+                        report(progress, stage, pct);
+                    }
+                }
+            }
+        }
+        int exit = proc.waitFor();
+        if (exit != 0) {
+            throw new IllegalStateException("ffmpeg failed exit=" + exit + " tail: " + tail);
+        }
+    }
+
+    private static long parseTimeUs(String line) {
+        int idx = line.indexOf("time=");
+        if (idx < 0) return -1;
+        String rest = line.substring(idx + 5).trim();
+        int end = rest.indexOf(' ');
+        if (end >= 0) rest = rest.substring(0, end);
+        try {
+            String[] parts = rest.split(":");
+            if (parts.length != 3) return -1;
+            long h = Long.parseLong(parts[0]);
+            long m = Long.parseLong(parts[1]);
+            double s = Double.parseDouble(parts[2]);
+            return (long) (((h * 3600) + (m * 60) + s) * 1_000_000.0);
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private static long queryDurationUs(Context ctx, Uri uri) {
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        try {
+            retriever.setDataSource(ctx, uri);
+            String d = retriever.extractMetadata(MediaMetadataRetriever.METADATA_DURATION);
+            return d != null ? Long.parseLong(d) * 1000L : 0L;
+        } catch (Throwable t) {
+            return 0L;
+        } finally {
+            retriever.release();
+        }
+    }
+
+    private static void copyUriToFile(Context ctx, Uri uri, File dest) throws IOException {
+        InputStream in = ctx.getContentResolver().openInputStream(uri);
+        if (in == null) throw new IOException("cannot open input uri");
+        try (OutputStream out = new FileOutputStream(dest)) {
+            copyStream(in, out);
+        } finally {
+            in.close();
+        }
+    }
+
+    private static void copyStream(InputStream in, OutputStream out) throws IOException {
+        byte[] buffer = new byte[256 * 1024];
+        int n;
+        while ((n = in.read(buffer)) >= 0) {
+            if (n > 0) out.write(buffer, 0, n);
+        }
+        out.flush();
+    }
+
+    private static String joinArgs(List<String> args) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < args.size(); i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(args.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static void report(Progress p, String stage, int percent) {
+        if (p != null) p.onProgress(stage, percent);
+    }
+
+    private static void deleteQuietly(File f) {
+        if (f != null && f.exists()) {
+            try { f.delete(); } catch (Throwable ignored) {}
+        }
+    }
+}
+ authentic
