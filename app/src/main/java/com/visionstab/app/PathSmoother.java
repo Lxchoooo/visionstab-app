@@ -1,5 +1,7 @@
 package com.visionstab.app;
 
+import android.util.Log;
+
 /**
  * Camera-path correction math for the experimental stabilization
  * engine, implemented from the algorithm description (cumulative
@@ -152,12 +154,53 @@ public final class PathSmoother {
             }
             int radius = Math.max(1, (int) Math.round(sigmaFrames));
             double[] smoothedEased = boxMean(boxMin(eased, radius), radius);
+            {
+                double mn = 1.0, sum = 0.0;
+                int low = 0;
+                for (double v : eased) {
+                    mn = Math.min(mn, v);
+                    sum += v;
+                    if (v < 0.99) low++;
+                }
+                Log.i("VisionStabApp", "path easing min=" + mn
+                        + " mean=" + (sum / Math.max(1, eased.length))
+                        + " frames<0.99=" + low + "/" + eased.length);
+            }
             for (int i = 0; i < n; i++) {
                 double[] cand = mapAt(path, poses, smooth, i, smoothedEased[i]);
                 if (zoomNeeded(cand, aspect) <= zoom + 1e-9) {
                     maps[i] = cand;
                 }
             }
+        }
+
+        {
+            double mnTx = Double.POSITIVE_INFINITY, mxTx = Double.NEGATIVE_INFINITY;
+            double mnTy = Double.POSITIVE_INFINITY, mxTy = Double.NEGATIVE_INFINITY;
+            double mnAng = Double.POSITIVE_INFINITY, mxAng = Double.NEGATIVE_INFINITY;
+            double mnLs = Double.POSITIVE_INFINITY, mxLs = Double.NEGATIVE_INFINITY;
+            double wTx = 0, wTy = 0, wAng = 0, wLs = 0;
+            int wTxI = -1, wTyI = -1, wAngI = -1, wLsI = -1;
+            for (int i = 0; i < n; i++) {
+                mnTx = Math.min(mnTx, poses[i][0]); mxTx = Math.max(mxTx, poses[i][0]);
+                mnTy = Math.min(mnTy, poses[i][1]); mxTy = Math.max(mxTy, poses[i][1]);
+                mnAng = Math.min(mnAng, poses[i][2]); mxAng = Math.max(mxAng, poses[i][2]);
+                mnLs = Math.min(mnLs, poses[i][3]); mxLs = Math.max(mxLs, poses[i][3]);
+                double dTx = Math.abs(poses[i][0] - smooth[i][0]);
+                if (dTx > wTx) { wTx = dTx; wTxI = i; }
+                double dTy = Math.abs(poses[i][1] - smooth[i][1]);
+                if (dTy > wTy) { wTy = dTy; wTyI = i; }
+                double dAng = Math.abs(poses[i][2] - smooth[i][2]);
+                if (dAng > wAng) { wAng = dAng; wAngI = i; }
+                double dLs = Math.abs(poses[i][3] - smooth[i][3]);
+                if (dLs > wLs) { wLs = dLs; wLsI = i; }
+            }
+            Log.i("VisionStabApp", "path pose tx[" + mnTx + "," + mxTx + "] ty[" + mnTy
+                    + "," + mxTy + "] ang[" + mnAng + "," + mxAng + "] ls["
+                    + mnLs + "," + mxLs + "]");
+            Log.i("VisionStabApp", "path worst resid tx=" + wTx + "@" + wTxI
+                    + " ty=" + wTy + "@" + wTyI + " ang=" + wAng + "@" + wAngI
+                    + " ls=" + wLs + "@" + wLsI);
         }
 
         // Shake metric before folding the zoom in.

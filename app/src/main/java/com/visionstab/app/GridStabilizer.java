@@ -179,6 +179,23 @@ public class GridStabilizer {
             // zoom 4.39, which made the easing strangle the
             // correction almost everywhere).
             {
+                // Fill dropout frames (estimator null -> zero step)
+                // with the previous step instead of freezing the path.
+                int zeroFilled = 0;
+                double[] lastStep = null;
+                for (int i = 0; i < steps.length; i++) {
+                    double[] s = steps[i];
+                    boolean allZero = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+                    if (allZero) {
+                        if (lastStep != null) {
+                            steps[i] = lastStep.clone();
+                            zeroFilled++;
+                        }
+                    } else {
+                        lastStep = s;
+                    }
+                }
+                Log.i(TAG, "grid zeroStepsFilled=" + zeroFilled + "/" + steps.length);
                 double[][] clean = new double[steps.length][];
                 for (int i = 0; i < steps.length; i++) clean[i] = steps[i].clone();
                 for (int i = 1; i + 1 < steps.length; i++) {
