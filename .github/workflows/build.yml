@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -25,7 +25,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;26.1.10909125"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -49,31 +49,34 @@ jobs:
           sha256sum debug.keystore
           keytool -list -keystore debug.keystore -storepass android 2>/dev/null | grep -i SHA256 || true
 
-      - name: Fetch FFmpeg + glibc into app assets
+      - name: Build FFmpeg (Bionic arm64) with libvidstab + libx264
         run: |
           set -euo pipefail
-          mkdir -p app/src/main/jniLibs/arm64-v8a work
-          cd work
-          curl -L --fail -o ffmpeg.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz"
-          tar -xf ffmpeg.tar.xz
-          cp ffmpeg-master-latest-linuxarm64-gpl/bin/ffmpeg ../app/src/main/jniLibs/arm64-v8a/libffmegexec.so
-          curl -L --fail -o libc6.deb "https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.41-12+deb13u6_arm64.deb"
-          curl -L --fail -o libgcc.deb "https://deb.debian.org/debian/pool/main/g/gcc-12/libgcc-s1_12.2.0-14+deb12u1_arm64.deb"
-          mkdir -p deb1 deb2
-          (cd deb1 && ar x ../libc6.deb && tar -xf data.tar.xz)
-          (cd deb2 && ar x ../libgcc.deb && tar -xf data.tar.xz)
-          A=../app/src/main/jniLibs/arm64-v8a
-          LD=$(find deb1 -name 'ld-linux-aarch64.so.1' | head -1)
-          if [ -z "$LD" ]; then LD=$(find deb1 -name 'ld-*.so' | head -1); fi
-          cp -L "$LD" "$A/libldlinux.so"
-          cp -L "$(find deb1 -name 'libc.so.6' | head -1)" "$A/libglibc.so"
-          cp -L "$(find deb1 -name 'libm.so.6' | head -1)" "$A/libglibm.so"
-          cp -L "$(find deb1 -name 'libdl.so.2' | head -1)" "$A/libglibdl.so"
-          cp -L "$(find deb1 -name 'libpthread.so.0' | head -1)" "$A/libglibpthread.so"
-          cp -L "$(find deb1 -name 'librt.so.1' | head -1)" "$A/libglibrt.so"
-          cp -L "$(find deb1 -name 'libresolv.so.2' | head -1)" "$A/libglibresolv.so"
-          cp -L "$(find deb2 -name 'libgcc_s.so.1' | head -1)" "$A/libglibgccs.so"
-          ls -lh "$A"
+          TC="$ANDROID_HOME/ndk/26.1.10909125/toolchains/llvm/prebuilt/linux-x86_64"
+          WORK="$GITHUB_WORKSPACE/work"
+          mkdir -p "$WORK/shims" app/src/main/jniLibs/arm64-v8a
+          ln -sf "$TC/bin/aarch64-linux-android28-clang" "$WORK/shims/aarch64-linux-android-gcc"
+          ln -sf "$TC/bin/aarch64-linux-android28-clang++" "$WORK/shims/aarch64-linux-android-g++"
+          for t in ar ranlib strip nm; do ln -sf "$TC/bin/llvm-$t" "$WORK/shims/aarch64-linux-android-$t"; done
+          export PATH="$WORK/shims:$TC/bin:$PATH"
+          cd "$WORK"
+          git clone --depth 1 https://code.videolan.org/videolan/x264.git
+          cd x264
+          ./configure --prefix="$WORK/x264-install" --host=aarch64-linux-android --cross-prefix=aarch64-linux-android- --sysroot="$TC/sysroot" --enable-static --enable-pic --disable-cli --disable-asm --extra-cflags="-O2"
+          make -j4
+          make install
+          cd "$WORK"
+          git clone --depth 1 https://github.com/georgmartius/vidstab.git
+          cmake -B vidstab-build -S vidstab -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/26.1.10909125/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_INSTALL_PREFIX="$WORK/vidstab-install" -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build vidstab-build -j4
+          cmake --install vidstab-build
+          git clone --depth 1 --branch release/6.1 https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          cd ffmpeg-src
+          export PKG_CONFIG_LIBDIR="$WORK/x264-install/lib/pkgconfig:$WORK/vidstab-install/lib/pkgconfig"
+          ./configure --target-os=linux --arch=aarch64 --cpu=armv8-a --cross-prefix=aarch64-linux-android- --sysroot="$TC/sysroot" --enable-cross-compile --enable-gpl --enable-libx264 --enable-libvidstab --disable-doc --disable-ffplay --disable-avdevice --disable-network --disable-asm --extra-cflags="-I$WORK/x264-install/include -I$WORK/vidstab-install/include -O2" --extra-ldflags="-L$WORK/x264-install/lib -L$WORK/vidstab-install/lib"
+          make -j4 ffmpeg
+          cp ffmpeg "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmegexec.so"
+          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
 
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon --no-build-cache

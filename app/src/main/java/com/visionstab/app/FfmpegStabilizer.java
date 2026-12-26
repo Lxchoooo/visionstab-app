@@ -28,11 +28,12 @@ import java.util.List;
  *      (smoothing=30) + optzoom crop, re-encode with libx264 and the
  *      original audio copied (stream copy).
  *
- * The arm64 glibc FFmpeg binary and its runtime libraries ship as
- * jniLibs native libraries (fetched by CI from BtbN FFmpeg-Builds +
- * Debian glibc, extractNativeLibs=true) and are executed via the
- * extracted ld-linux loader from nativeLibraryDir, exactly like the
- * Termux setup (exec from the cache dir is denied on Android 14).
+ * FFmpeg + libvidstab are cross-compiled in CI against Bionic (the
+ * Android libc) with the NDK and ship as a jniLibs native binary
+ * (libffmegexec.so, extractNativeLibs=true), executed directly from
+ * nativeLibraryDir. The glibc BtbN build used in Termux dies at
+ * startup under the Android app seccomp filter (SIGSYS), so the
+ * pipeline is the same but linked for Android.
  */
 public class FfmpegStabilizer {
 
@@ -165,16 +166,16 @@ public class FfmpegStabilizer {
                 }
             }
         }
-        return linkDir;
+        return nativeDir;
     }
 
     private static void runFfmpeg(File glibcDir, File ffmpeg, File ld, List<String> args,
                                   String stage, int basePercent, int spanPercent,
                                   long durationUs, Progress progress) throws Exception {
         List<String> command = new ArrayList<>();
-        command.add(ld.getAbsolutePath());
-        command.add("--library-path");
-        command.add(glibcDir.getAbsolutePath());
+        // Bionic-linked ffmpeg PIE: defined by the system linker
+        // directly, no glibc ld.so in between (app seccomp kills
+        // glibc binaries at startup with SIGSYS).
         command.add(ffmpeg.getAbsolutePath());
         command.add("-hide_banner");
         command.addAll(args);
