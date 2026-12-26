@@ -57,7 +57,7 @@ jobs:
           mkdir -p "$WORK/shims" app/src/main/jniLibs/arm64-v8a
           ln -sf "$TC/bin/aarch64-linux-android28-clang" "$WORK/shims/aarch64-linux-android-gcc"
           ln -sf "$TC/bin/aarch64-linux-android28-clang++" "$WORK/shims/aarch64-linux-android-g++"
-          for t in ar ranlib strip nm; do ln -sf "$TC/bin/llvm-$t" "$WORK/shims/aarch64-linux-android-$t"; done
+          for t in ar ranlib strip nm strings objcopy objdump readelf; do ln -sf "$TC/bin/llvm-$t" "$WORK/shims/aarch64-linux-android-$t"; done
           export PATH="$WORK/shims:$TC/bin:$PATH"
           export CC="$TC/bin/aarch64-linux-android28-clang"
           export CXX="$TC/bin/aarch64-linux-android28-clang++"
@@ -69,10 +69,11 @@ jobs:
           echo 'int main(void){return 0;}' > "$WORK/hello.c"
           "$CC" "$WORK/hello.c" -o "$WORK/hello"
           file "$WORK/hello"
+          "$WORK/shims/aarch64-linux-android-gcc" "$WORK/hello.c" -o "$WORK/hello2" && file "$WORK/hello2" || echo "SHIM GCC FAILED (non-fatal if CC env is used)"
           cd "$WORK"
           git clone --depth 1 https://code.videolan.org/videolan/x264.git
           cd x264
-          ./configure --prefix="$WORK/x264-install" --host=aarch64-linux-android --cross-prefix=aarch64-linux-android- --cc="$TC/bin/aarch64-linux-android28-clang" --sysroot="$TC/sysroot" --enable-static --enable-pic --disable-cli --disable-asm --extra-cflags="-O2"
+          ./configure --prefix="$WORK/x264-install" --host=aarch64-linux-android --sysroot="$TC/sysroot" --enable-static --enable-pic --disable-cli --disable-asm --extra-cflags="-O2"
           make -j4
           make install
           cd "$WORK"
