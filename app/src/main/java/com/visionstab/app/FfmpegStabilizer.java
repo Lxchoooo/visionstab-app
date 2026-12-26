@@ -50,6 +50,7 @@ public class FfmpegStabilizer {
     public static volatile int stabLevel = 1;
     private static final String FFMPEG_BIN = "libffmegexec.so";
 
+
     public interface Progress {
         void onProgress(String stage, int percent);
     }
@@ -91,26 +92,30 @@ public class FfmpegStabilizer {
                 smoothing = effFps > 0 ? (int) Math.round(effFps * 3.6) : 60;
                 if (smoothing < 30) smoothing = 30;
                 if (smoothing > 120) smoothing = 120;
-                zoomOpt = ":optzoom=1:zoom=1.15";
+                zoomOpt = ":optzoom=1:zoom=1.15:optalgo=opt";
                 presetName = "veryfast";
                 crfValue = "17";
-                detectSuffix = ":mincontrast=0.15:shakiness=8";
+                detectSuffix = ":mincontrast=0.15:shakiness=10";
             } else if (level == 0) {
-                smoothing = effFps > 0 ? (int) Math.round(effFps * 1.0) : 15;
-                if (smoothing < 15) smoothing = 15;
-                if (smoothing > 45) smoothing = 45;
-                zoomOpt = ":optzoom=1:zoom=1.05";
+                smoothing = effFps > 0 ? (int) Math.round(effFps * 0.6) : 12;
+                if (smoothing < 12) smoothing = 12;
+                if (smoothing > 30) smoothing = 30;
+                zoomOpt = ":optzoom=1:zoom=1.05:optalgo=opt:maxangle=0.05";
                 presetName = "ultrafast";
                 crfValue = "18";
-                detectSuffix = ":mincontrast=0.15";
+                detectSuffix = ":mincontrast=0.15:accuracy=10";
             } else {
-                smoothing = effFps > 0 ? (int) Math.round(effFps * 2.4) : 30;
-                if (smoothing < 30) smoothing = 30;
-                if (smoothing > 90) smoothing = 90;
-                zoomOpt = ":optzoom=1:zoom=1.08";
-                presetName = "superfast";
-                crfValue = "18";
-                detectSuffix = ":mincontrast=0.15";
+                // Reference replica, gentled (user verdict: the exact
+                // Termux replica at smoothing=30 stabilized well but
+                // jellied a bit on pans; smoothing=20 + maxangle cap
+                // measured the same motion reduction with less warp).
+                smoothing = effFps > 0 ? (int) Math.round(effFps * 0.8) : 20;
+                if (smoothing < 12) smoothing = 12;
+                if (smoothing > 45) smoothing = 45;
+                zoomOpt = ":optzoom=1:optalgo=opt:maxangle=0.035";
+                presetName = "ultrafast";
+                crfValue = "20";
+                detectSuffix = "";
             }
             String prefix = "";
             if (fpsCap > 0) {
@@ -118,7 +123,7 @@ public class FfmpegStabilizer {
                         ? String.valueOf((int) Math.round(fpsCap)) : String.valueOf(fpsCap)) + ",";
             }
             if (maxHeight > 0) {
-                prefix += "scale=-2:'min(ih," + maxHeight + ")',";
+                prefix += "scale=-2:'floor(min(ih," + maxHeight + ")/2)*2',";
             }
             Log.i(TAG, "settings level=" + level + " maxHeight=" + maxHeight
                     + " fpsCap=" + fpsCap + " smoothing=" + smoothing + " preset=" + presetName);
@@ -150,6 +155,13 @@ public class FfmpegStabilizer {
             pass2.add(crfValue);
             pass2.add("-c:a");
             pass2.add("copy");
+            if (effFps > 0) {
+                // Constant-rate output at the effective fps: without
+                // this, VFR sources keep their timestamp grid and the
+                // encoder duplicates frames unevenly (judder/jelly).
+                pass2.add("-r");
+                pass2.add(String.valueOf(Math.max(1, (int) Math.round(effFps))));
+            }
             pass2.add(outputFile.getAbsolutePath());
             try {
                 runFfmpeg(ffmpeg, pass2,

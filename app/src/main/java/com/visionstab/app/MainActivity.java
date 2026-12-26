@@ -26,16 +26,14 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 /**
- * VisionStab (standalone, no root) home screen:
+ * VisionStab (standalone, no root) home screen.
  *
- * 1. Live (LSPosed/Vector): the hook in MainHook stabilizes Camera2
- *    streams in realtime for the apps selected in the manager. That
- *    path needs root and stays untouched by this screen.
- * 2. Offline (no root): this screen finds the latest video in the
- *    gallery and stabilizes it with a two-pass MediaCodec/GL pipeline
- *    (see OfflineStabilizer), writing the result to Movies/VisionStab.
- *    Two-pass offline smoothing gets much closer to the ffmpeg vidstab
- *    result than the causal live path can.
+ * Lets the user pick the latest gallery video (or any video via the
+ * system picker), choose output resolution / fps / stabilization
+ * strength, and runs the two-pass FFmpeg + libvidstab pipeline (see
+ * FfmpegStabilizer), writing the result to Movies/VisionStab. The
+ * processing runs in a background thread under a foreground service
+ * (StabilizeService) so it survives app switching.
  */
 public class MainActivity extends Activity {
 
@@ -52,6 +50,7 @@ public class MainActivity extends Activity {
     private Spinner resolutionSpinner;
     private Spinner fpsSpinner;
     private Spinner levelSpinner;
+    private Spinner engineSpinner;
     private Button stabilizeButton;
     private ProgressBar progressBar;
 
@@ -98,6 +97,9 @@ public class MainActivity extends Activity {
         root.addView(makeLabel("Estabilización"));
         levelSpinner = makeSpinner(new String[]{"Suave", "Equilibrada", "Fuerte"}, 1);
         root.addView(levelSpinner);
+        root.addView(makeLabel("Motor"));
+        engineSpinner = makeSpinner(new String[]{"Vidstab (FFmpeg)", "Experimental (malla)"}, 0);
+        root.addView(engineSpinner);
 
         chooseButton = new Button(this);
         chooseButton.setText("Elegir video");
@@ -318,11 +320,19 @@ public class MainActivity extends Activity {
         }
         new Thread(() -> {
             try {
-                FfmpegStabilizer.stabilize(MainActivity.this, inputUri, outputUri,
-                        (stage, percent) -> runOnUiThread(() -> {
-                            progressBar.setProgress(percent);
-                            statusText.setText(stage + " (" + percent + "%)");
-                        }));
+                if (engineSpinner.getSelectedItemPosition() == 1) {
+                    GridStabilizer.stabilize(MainActivity.this, inputUri, outputUri,
+                            (stage, percent) -> runOnUiThread(() -> {
+                                progressBar.setProgress(percent);
+                                statusText.setText(stage + " (" + percent + "%)");
+                            }));
+                } else {
+                    FfmpegStabilizer.stabilize(MainActivity.this, inputUri, outputUri,
+                            (stage, percent) -> runOnUiThread(() -> {
+                                progressBar.setProgress(percent);
+                                statusText.setText(stage + " (" + percent + "%)");
+                            }));
+                }
                 if (Build.VERSION.SDK_INT >= 29) {
                     ContentValues done = new ContentValues();
                     done.put(MediaStore.Video.Media.IS_PENDING, 0);
