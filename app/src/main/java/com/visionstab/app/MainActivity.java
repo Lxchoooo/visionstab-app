@@ -4,6 +4,8 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.ContentUris;
 import android.content.ContentValues;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -13,11 +15,13 @@ import android.os.Bundle;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Log;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 /**
  * VisionStab (standalone, no root) home screen:
@@ -41,6 +45,8 @@ public class MainActivity extends Activity {
     private TextView latestText;
     private TextView statusText;
     private Button chooseButton;
+    private Button copyErrorButton;
+    private String lastErrorText = "";
     private Button stabilizeButton;
     private ProgressBar progressBar;
 
@@ -96,6 +102,12 @@ public class MainActivity extends Activity {
         statusText = new TextView(this);
         statusText.setTextSize(15);
         root.addView(statusText);
+
+        copyErrorButton = new Button(this);
+        copyErrorButton.setText("Copiar error completo");
+        copyErrorButton.setVisibility(View.GONE);
+        copyErrorButton.setOnClickListener(v -> copyLastError());
+        root.addView(copyErrorButton);
 
         setContentView(root);
 
@@ -233,6 +245,14 @@ public class MainActivity extends Activity {
         return getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
     }
 
+    private void copyLastError() {
+        if (lastErrorText == null || lastErrorText.isEmpty()) return;
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard == null) return;
+        clipboard.setPrimaryClip(ClipData.newPlainText("VisionStab error", lastErrorText));
+        Toast.makeText(this, "Error copiado al portapapeles", Toast.LENGTH_SHORT).show();
+    }
+
     private void startStabilization() {
         final Uri inputUri = selectedVideoUri != null ? selectedVideoUri : latestVideoUri;
         final String inputName = selectedVideoUri != null ? selectedVideoName : latestVideoName;
@@ -245,6 +265,7 @@ public class MainActivity extends Activity {
         pendingOutputUri = outputUri;
         running = true;
         stabilizeButton.setEnabled(false);
+        copyErrorButton.setVisibility(View.GONE);
         progressBar.setProgress(0);
         statusText.setText("Procesando " + inputName + " ...");
         Log.i(TAG, "start offline stabilization: " + inputName + " -> " + outputUri);
@@ -275,9 +296,14 @@ public class MainActivity extends Activity {
                     getContentResolver().delete(outputUri, null, null);
                 } catch (Throwable ignored) {}
                 pendingOutputUri = null;
+                String ffmpegTail = FfmpegStabilizer.lastTail;
+                lastErrorText = Log.getStackTraceString(t)
+                        + "\n\n--- salida de ffmpeg (cola) ---\n"
+                        + (ffmpegTail != null ? ffmpegTail : "");
                 runOnUiThread(() -> {
                     running = false;
-                    statusText.setText("Fallo: " + t);
+                    statusText.setText("Fallo: " + t.getMessage());
+                    copyErrorButton.setVisibility(View.VISIBLE);
                     stabilizeButton.setEnabled(true);
                     refreshLatest();
                 });

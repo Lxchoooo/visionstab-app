@@ -37,6 +37,9 @@ import java.util.List;
 public class FfmpegStabilizer {
 
     private static final String TAG = "VisionStabApp";
+
+    /** Tail of the last ffmpeg process output, for error reporting. */
+    public static volatile String lastTail = "";
     private static final String FFMPEG_BIN = "libffmegexec.so";
     private static final String LD_LINUX = "libldlinux.so";
 
@@ -178,13 +181,17 @@ public class FfmpegStabilizer {
         Log.i(TAG, "run: " + joinArgs(command));
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.redirectErrorStream(true);
+        // glibc registers rseq during early init; Android app seccomp
+        // can kill the process (SIGSYS, exit 128+31) on that syscall
+        // before ffmpeg prints anything. Disable rseq registration.
+        pb.environment().put("GLIBC_TUNABLES", "glibc.pthread.rseq=0");
         Process proc = pb.start();
         StringBuilder tail = new StringBuilder();
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                if (tail.length() > 8000) tail.delete(0, 4000);
+                if (tail.length() > 30000) tail.delete(0, 15000);
                 tail.append(line).append('\n');
                 if (durationUs > 0 && line.contains("time=")) {
                     long tUs = parseTimeUs(line);
@@ -197,8 +204,10 @@ public class FfmpegStabilizer {
             }
         }
         int exit = proc.waitFor();
+        lastTail = tail.toString();
         if (exit != 0) {
-            throw new IllegalStateException("ffmpeg failed exit=" + exit + " tail: " + tail);
+            String signal = exit > 128 ? " (signal " + (exit - 128) + ")" : "";
+            throw new IllegalStateException("ffmpeg failed exit=" + exit + signal + " tail: " + tail);
         }
     }
 
