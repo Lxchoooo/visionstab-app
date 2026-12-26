@@ -77,8 +77,9 @@ jobs:
           make -j4
           make install
           cd "$WORK"
-          git clone --depth 1 https://github.com/georgmartius/vidstab.git
-          cmake -B vidstab-build -S vidstab -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/26.1.10909125/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_INSTALL_PREFIX="$WORK/vidstab-install" -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release
+          git clone https://github.com/georgmartius/vid.stab.git vidstab
+          git -C vidstab checkout e2445c4081658318223762a696eb1c645c2d7168
+          cmake -B vidstab-build -S vidstab -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/26.1.10909125/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_INSTALL_PREFIX="$WORK/vidstab-install" -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DUSE_OMP=OFF -DSSE2_FOUND=FALSE
           cmake --build vidstab-build -j4
           cmake --install vidstab-build
           git clone --depth 1 --branch release/6.1 https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
