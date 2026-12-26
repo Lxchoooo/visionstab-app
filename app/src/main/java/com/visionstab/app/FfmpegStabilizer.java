@@ -277,19 +277,6 @@ public class FfmpegStabilizer {
         }
     }
 
-    private static double queryFps(Context ctx, Uri uri) {
-        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
-        try {
-            retriever.setDataSource(ctx, uri);
-            String v = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE);
-            return v != null ? Double.parseDouble(v) : 0.0;
-        } catch (Throwable t) {
-            return 0.0;
-        } finally {
-            try { retriever.release(); } catch (Throwable ignored) {}
-        }
-    }
-
     private static long queryDurationUs(Context ctx, Uri uri) {
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {
