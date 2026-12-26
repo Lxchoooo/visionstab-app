@@ -270,6 +270,11 @@ public class MainActivity extends Activity {
         statusText.setText("Procesando " + inputName + " ...");
         Log.i(TAG, "start offline stabilization: " + inputName + " -> " + outputUri);
 
+        try {
+            startForegroundService(new Intent(this, StabilizeService.class));
+        } catch (Throwable t) {
+            Log.w(TAG, "could not start foreground service: " + t);
+        }
         new Thread(() -> {
             try {
                 FfmpegStabilizer.stabilize(MainActivity.this, inputUri, outputUri,
@@ -284,6 +289,7 @@ public class MainActivity extends Activity {
                 }
                 pendingOutputUri = null;
                 runOnUiThread(() -> {
+                    stopService(new Intent(MainActivity.this, StabilizeService.class));
                     running = false;
                     progressBar.setProgress(100);
                     statusText.setText("Listo. El video estabilizado esta en Movies/VisionStab.");
@@ -301,6 +307,7 @@ public class MainActivity extends Activity {
                         + "\n\n--- salida de ffmpeg (cola) ---\n"
                         + (ffmpegTail != null ? ffmpegTail : "");
                 runOnUiThread(() -> {
+                    stopService(new Intent(MainActivity.this, StabilizeService.class));
                     running = false;
                     statusText.setText("Fallo: " + t.getMessage());
                     copyErrorButton.setVisibility(View.VISIBLE);

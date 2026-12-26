@@ -94,7 +94,7 @@ public class FfmpegStabilizer {
             pass2.add("-c:v");
             pass2.add("libx264");
             pass2.add("-preset");
-            pass2.add("fast");
+            pass2.add("veryfast");
             pass2.add("-crf");
             pass2.add("18");
             pass2.add("-c:a");
