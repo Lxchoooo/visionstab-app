@@ -130,7 +130,7 @@ public class FfmpegStabilizer {
             File dest = new File(dir, name);
             long expected = -1;
             try {
-                AssetManager.AssetFileDescriptor afd = assets.openFd(ASSET_DIR + "/" + name);
+                android.content.res.AssetFileDescriptor afd = assets.openFd(ASSET_DIR + "/" + name);
                 expected = afd.getLength();
                 afd.close();
             } catch (IOException ignored) {
@@ -212,7 +212,7 @@ public class FfmpegStabilizer {
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {
             retriever.setDataSource(ctx, uri);
-            String d = retriever.extractMetadata(MediaMetadataRetriever.METADATA_DURATION);
+            String d = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
             return d != null ? Long.parseLong(d) * 1000L : 0L;
         } catch (Throwable t) {
             return 0L;
