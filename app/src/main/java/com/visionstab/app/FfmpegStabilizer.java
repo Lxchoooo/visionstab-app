@@ -217,7 +217,7 @@ public class FfmpegStabilizer {
         } catch (Throwable t) {
             return 0L;
         } finally {
-            retriever.release();
+            try { retriever.release(); } catch (Throwable ignored) {}
         }
     }
 
