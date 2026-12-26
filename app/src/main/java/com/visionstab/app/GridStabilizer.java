@@ -174,6 +174,44 @@ public class GridStabilizer {
             int frameCount = stepList.size();
             if (frameCount < 2) throw new IllegalStateException("too few frames: " + frameCount);
             double[][] steps = stepList.toArray(new double[0][]);
+            // Median-of-3 + clamp: single-frame estimator spikes
+            // poison the cumulative path (the walking clip needed
+            // zoom 4.39, which made the easing strangle the
+            // correction almost everywhere).
+            {
+                double[][] clean = new double[steps.length][];
+                for (int i = 0; i < steps.length; i++) clean[i] = steps[i].clone();
+                for (int i = 1; i + 1 < steps.length; i++) {
+                    for (int k = 0; k < 4; k++) {
+                        double a = steps[i - 1][k], b = steps[i][k], c = steps[i + 1][k];
+                        clean[i][k] = a < b ? (b < c ? b : Math.max(a, c))
+                                : (a < c ? a : Math.max(b, c));
+                    }
+                }
+                int clamped = 0;
+                double mTx = 0, mTy = 0, mAng = 0, mLs = 0;
+                double[] lim = {0.04, 0.04, 0.03, 0.015};
+                for (int i = 0; i < clean.length; i++) {
+                    double[] s = clean[i];
+                    mTx = Math.max(mTx, Math.abs(s[0]));
+                    mTy = Math.max(mTy, Math.abs(s[1]));
+                    mAng = Math.max(mAng, Math.abs(s[2]));
+                    mLs = Math.max(mLs, Math.abs(s[3]));
+                    for (int k = 0; k < 4; k++) {
+                        if (s[k] > lim[k]) { s[k] = lim[k]; clamped++; }
+                        else if (s[k] < -lim[k]) { s[k] = -lim[k]; clamped++; }
+                    }
+                }
+                Log.i(TAG, "grid steps sanitized max|tx|=" + mTx + " max|ty|=" + mTy
+                        + " max|ang|=" + mAng + " max|logScale|=" + mLs
+                        + " clamped=" + clamped);
+                steps = clean;
+                for (int i = 0; i < steps.length; i += 50) {
+                    double[] s = steps[i];
+                    Log.i(TAG, "grid step[" + i + "] tx=" + s[0] + " ty=" + s[1]
+                            + " ang=" + s[2] + " ls=" + s[3]);
+                }
+            }
             double aspect = (double) codedW / (double) codedH;
             boolean matrixRotated = Math.abs(probeMatrix[4]) > Math.abs(probeMatrix[0])
                     || Math.abs(probeMatrix[1]) > Math.abs(probeMatrix[5]);
@@ -252,9 +290,14 @@ public class GridStabilizer {
             ffArgs.add("-preset"); ffArgs.add("ultrafast");
             ffArgs.add("-crf"); ffArgs.add(String.valueOf(crf));
             ffArgs.add("-pix_fmt"); ffArgs.add("yuv420p");
-            if (hintDeg != 0) {
-                ffArgs.add("-metadata:s:v:0");
-                ffArgs.add("rotate=" + hintDeg);
+            // Physical rotation instead of container metadata:
+            // movenc in FFmpeg 6.1 ignores the rotate metadata.
+            if (hintDeg == 90) {
+                ffArgs.add("-vf"); ffArgs.add("transpose=1");
+            } else if (hintDeg == 270) {
+                ffArgs.add("-vf"); ffArgs.add("transpose=2");
+            } else if (hintDeg == 180) {
+                ffArgs.add("-vf"); ffArgs.add("transpose=2,transpose=2");
             }
             ffArgs.add(gridTmpOut.getAbsolutePath());
             Log.i(TAG, "grid ffmpeg " + ffArgs);
