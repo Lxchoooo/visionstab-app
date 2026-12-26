@@ -1,7 +1,6 @@
 package com.visionstab.app;
 
 import android.content.Context;
-import android.content.res.AssetManager;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.util.Log;
@@ -41,8 +40,15 @@ public class FfmpegStabilizer {
 
     /** Tail of the last ffmpeg process output, for error reporting. */
     public static volatile String lastTail = "";
+
+    // User settings, set from the UI before calling stabilize().
+    // maxHeight: 0 = original height, else cap output height (px).
+    // fpsCap: 0 = original fps, else convert to this frame rate.
+    // stabLevel: 0 = suave, 1 = equilibrada, 2 = fuerte.
+    public static volatile int maxHeight = 0;
+    public static volatile double fpsCap = 0;
+    public static volatile int stabLevel = 1;
     private static final String FFMPEG_BIN = "libffmegexec.so";
-    private static final String LD_LINUX = "libldlinux.so";
 
     public interface Progress {
         void onProgress(String stage, int percent);
@@ -60,12 +66,10 @@ public class FfmpegStabilizer {
         try {
             report(progress, "Preparando FFmpeg (la primera vez tarda)", 1);
             File nativeDir = new File(ctx.getApplicationInfo().nativeLibraryDir);
-            File ffDir = resolveFfmpeg(ctx, cache);
+            resolveFfmpeg(ctx, cache);
             File ffmpeg = new File(nativeDir, FFMPEG_BIN);
-            File ld = new File(nativeDir, LD_LINUX);
-            if (!ffmpeg.canExecute() || !ld.canExecute()) {
-                Log.w(TAG, "ffmpeg canExecute=" + ffmpeg.canExecute()
-                        + " ld canExecute=" + ld.canExecute());
+            if (!ffmpeg.canExecute()) {
+                Log.w(TAG, "ffmpeg canExecute=false");
             }
 
             report(progress, "Copiando video", 2);
@@ -73,16 +77,62 @@ public class FfmpegStabilizer {
             long durationUs = queryDurationUs(ctx, inputUri);
             Log.i(TAG, "ffmpeg input bytes=" + inputFile.length() + " durationUs=" + durationUs);
 
+            // --- user settings -> filter params ---
+            int level = stabLevel;
+            double srcFps = 0;
+            try { srcFps = queryFps(ctx, inputUri); } catch (Throwable ignored) {}
+            double effFps = fpsCap > 0 ? fpsCap : srcFps;
+            int smoothing;
+            String zoomOpt;
+            String presetName;
+            String crfValue;
+            String detectSuffix;
+            if (level == 2) {
+                smoothing = effFps > 0 ? (int) Math.round(effFps * 3.6) : 60;
+                if (smoothing < 30) smoothing = 30;
+                if (smoothing > 120) smoothing = 120;
+                zoomOpt = ":optzoom=1:zoom=1.15";
+                presetName = "veryfast";
+                crfValue = "17";
+                detectSuffix = ":mincontrast=0.15:shakiness=8";
+            } else if (level == 0) {
+                smoothing = effFps > 0 ? (int) Math.round(effFps * 1.0) : 15;
+                if (smoothing < 15) smoothing = 15;
+                if (smoothing > 45) smoothing = 45;
+                zoomOpt = ":optzoom=1:zoom=1.05";
+                presetName = "ultrafast";
+                crfValue = "18";
+                detectSuffix = ":mincontrast=0.15";
+            } else {
+                smoothing = effFps > 0 ? (int) Math.round(effFps * 2.4) : 30;
+                if (smoothing < 30) smoothing = 30;
+                if (smoothing > 90) smoothing = 90;
+                zoomOpt = ":optzoom=1:zoom=1.08";
+                presetName = "superfast";
+                crfValue = "18";
+                detectSuffix = ":mincontrast=0.15";
+            }
+            String prefix = "";
+            if (fpsCap > 0) {
+                prefix += "fps=" + (fpsCap == Math.round(fpsCap)
+                        ? String.valueOf((int) Math.round(fpsCap)) : String.valueOf(fpsCap)) + ",";
+            }
+            if (maxHeight > 0) {
+                prefix += "scale=-2:'min(ih," + maxHeight + ")',";
+            }
+            Log.i(TAG, "settings level=" + level + " maxHeight=" + maxHeight
+                    + " fpsCap=" + fpsCap + " smoothing=" + smoothing + " preset=" + presetName);
+
             List<String> pass1 = new ArrayList<>();
             pass1.add("-y");
             pass1.add("-i");
             pass1.add(inputFile.getAbsolutePath());
             pass1.add("-vf");
-            pass1.add("vidstabdetect=result=" + transformsFile.getAbsolutePath() + ":mincontrast=0.15:shakiness=8");
+            pass1.add(prefix + "vidstabdetect=result=" + transformsFile.getAbsolutePath() + detectSuffix);
             pass1.add("-f");
             pass1.add("null");
             pass1.add("-");
-            runFfmpeg(ffDir, ffmpeg, ld, pass1,
+            runFfmpeg(ffmpeg, pass1,
                     "Detectando movimiento (pasada 1/2)", 2, 43, durationUs, progress);
 
             List<String> pass2 = new ArrayList<>();
@@ -90,28 +140,19 @@ public class FfmpegStabilizer {
             pass2.add("-i");
             pass2.add(inputFile.getAbsolutePath());
             pass2.add("-vf");
-            int smoothing = 30;
-            try {
-                double fpsValue = queryFps(ctx, inputUri);
-                if (fpsValue > 0) {
-                    smoothing = (int) Math.round(fpsValue * 3.6);
-                    if (smoothing < 30) smoothing = 30;
-                    if (smoothing > 120) smoothing = 120;
-                }
-            } catch (Throwable ignored) {}
-            pass2.add("vidstabtransform=input=" + transformsFile.getAbsolutePath()
-                    + ":smoothing=" + smoothing + ":optzoom=1:zoom=1.15");
+            pass2.add(prefix + "vidstabtransform=input=" + transformsFile.getAbsolutePath()
+                    + ":smoothing=" + smoothing + zoomOpt);
             pass2.add("-c:v");
             pass2.add("libx264");
             pass2.add("-preset");
-            pass2.add("ultrafast");
+            pass2.add(presetName);
             pass2.add("-crf");
-            pass2.add("18");
+            pass2.add(crfValue);
             pass2.add("-c:a");
             pass2.add("copy");
             pass2.add(outputFile.getAbsolutePath());
             try {
-                runFfmpeg(ffDir, ffmpeg, ld, pass2,
+                runFfmpeg(ffmpeg, pass2,
                         "Estabilizando (pasada 2/2)", 45, 54, durationUs, progress);
             } catch (Throwable firstFailure) {
                 // Audio stream-copy fails when the source audio codec
@@ -123,7 +164,7 @@ public class FfmpegStabilizer {
                 pass2b.set(copyIdx, "aac");
                 pass2b.add(pass2b.size() - 1, "-b:a");
                 pass2b.add(pass2b.size() - 1, "160k");
-                runFfmpeg(ffDir, ffmpeg, ld, pass2b,
+                runFfmpeg(ffmpeg, pass2b,
                         "Estabilizando (audio AAC)", 45, 54, durationUs, progress);
             }
 
@@ -149,52 +190,20 @@ public class FfmpegStabilizer {
     }
 
     private static File resolveFfmpeg(Context ctx, File cache) throws IOException {
-        // The ffmpeg binary and ld-linux ship as native libraries
-        // (jniLibs, extractNativeLibs=true): Android refuses execve
-        // from the cache dir (error=13), but nativeLibraryDir is the
-        // sanctioned location for executable code. The runtime libs
-        // keep lib*.so jniLibs names; here we expose them under their
-        // DT_NEEDED names via symlinks so ld-linux finds them.
+        // The ffmpeg binary ships as a jniLibs native library and is
+        // extracted by the system to nativeLibraryDir, from where it
+        // can be executed directly (exec from the cache dir is denied
+        // on Android 14; glibc builds also die under app seccomp).
         File nativeDir = new File(ctx.getApplicationInfo().nativeLibraryDir);
         File ffmpeg = new File(nativeDir, FFMPEG_BIN);
-        File ld = new File(nativeDir, LD_LINUX);
         if (!ffmpeg.exists()) {
-            throw new IllegalStateException("native ffmpeg libs missing in "
-                    + nativeDir.getAbsolutePath()
-                    + " (build without CI fetch step?)");
-        }
-        File linkDir = new File(cache, "glibclinks");
-        if (!linkDir.exists()) linkDir.mkdirs();
-        String[][] links = {
-                {"libc.so.6", "libglibc.so"},
-                {"libm.so.6", "libglibm.so"},
-                {"libdl.so.2", "libglibdl.so"},
-                {"libpthread.so.0", "libglibpthread.so"},
-                {"librt.so.1", "libglibrt.so"},
-                {"libresolv.so.2", "libglibresolv.so"},
-                {"libgcc_s.so.1", "libglibgccs.so"},
-        };
-        for (String[] pair : links) {
-            File link = new File(linkDir, pair[0]);
-            File target = new File(nativeDir, pair[1]);
-            if (!target.exists()) continue;
-            try {
-                if (link.exists() || java.nio.file.Files.isSymbolicLink(link.toPath())) {
-                    link.delete();
-                }
-                android.system.Os.symlink(target.getAbsolutePath(), link.getAbsolutePath());
-            } catch (Throwable t) {
-                Log.w(TAG, "symlink " + pair[0] + " failed, copying: " + t);
-                try (InputStream in = new FileInputStream(target);
-                     OutputStream out = new FileOutputStream(link)) {
-                    copyStream(in, out);
-                }
-            }
+            throw new IllegalStateException("native ffmpeg binary missing in "
+                    + nativeDir.getAbsolutePath());
         }
         return nativeDir;
     }
 
-    private static void runFfmpeg(File glibcDir, File ffmpeg, File ld, List<String> args,
+    private static void runFfmpeg(File ffmpeg, List<String> args,
                                   String stage, int basePercent, int spanPercent,
                                   long durationUs, Progress progress) throws Exception {
         List<String> command = new ArrayList<>();
@@ -252,6 +261,19 @@ public class FfmpegStabilizer {
             return (long) (((h * 3600) + (m * 60) + s) * 1_000_000.0);
         } catch (Throwable t) {
             return -1;
+        }
+    }
+
+    private static double queryFps(Context ctx, Uri uri) {
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        try {
+            retriever.setDataSource(ctx, uri);
+            String v = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE);
+            return v != null ? Double.parseDouble(v) : 0.0;
+        } catch (Throwable t) {
+            return 0.0;
+        } finally {
+            try { retriever.release(); } catch (Throwable ignored) {}
         }
     }
 

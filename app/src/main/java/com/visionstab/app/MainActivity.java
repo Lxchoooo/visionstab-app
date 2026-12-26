@@ -17,7 +17,9 @@ import android.provider.OpenableColumns;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.Spinner;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -47,6 +49,9 @@ public class MainActivity extends Activity {
     private Button chooseButton;
     private Button copyErrorButton;
     private String lastErrorText = "";
+    private Spinner resolutionSpinner;
+    private Spinner fpsSpinner;
+    private Spinner levelSpinner;
     private Button stabilizeButton;
     private ProgressBar progressBar;
 
@@ -83,6 +88,16 @@ public class MainActivity extends Activity {
         latestText = new TextView(this);
         latestText.setTextSize(15);
         root.addView(latestText);
+
+        root.addView(makeLabel("Resolución de salida"));
+        resolutionSpinner = makeSpinner(new String[]{"Original", "1080p", "720p", "480p"}, 0);
+        root.addView(resolutionSpinner);
+        root.addView(makeLabel("FPS de salida"));
+        fpsSpinner = makeSpinner(new String[]{"Original", "30", "25", "24"}, 0);
+        root.addView(fpsSpinner);
+        root.addView(makeLabel("Estabilización"));
+        levelSpinner = makeSpinner(new String[]{"Suave", "Equilibrada", "Fuerte"}, 1);
+        root.addView(levelSpinner);
 
         chooseButton = new Button(this);
         chooseButton.setText("Elegir video");
@@ -147,6 +162,24 @@ public class MainActivity extends Activity {
         }
     }
 
+    private TextView makeLabel(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(15);
+        tv.setPadding(0, 24, 0, 4);
+        return tv;
+    }
+
+    private Spinner makeSpinner(String[] items, int selected) {
+        Spinner spinner = new Spinner(this);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_item, items);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(adapter);
+        spinner.setSelection(selected);
+        return spinner;
+    }
+
     private void pickVideo() {
         if (running) return;
         Intent intent = new Intent(Intent.ACTION_PICK, MediaStore.Video.Media.EXTERNAL_CONTENT_URI);
@@ -194,8 +227,13 @@ public class MainActivity extends Activity {
         if (!hasVideoPermission()) {
             latestVideoUri = null;
             latestVideoName = null;
-            latestText.setText("\nFalta el permiso de videos para buscar el ultimo clip.\n");
-            stabilizeButton.setEnabled(false);
+            if (selectedVideoUri != null) {
+                latestText.setText("\nVideo elegido: " + selectedVideoName + "\n");
+                stabilizeButton.setEnabled(true);
+            } else {
+                latestText.setText("\nFalta el permiso de videos para buscar el ultimo clip.\n");
+                stabilizeButton.setEnabled(false);
+            }
             return;
         }
         latestVideoUri = null;
@@ -270,6 +308,9 @@ public class MainActivity extends Activity {
         statusText.setText("Procesando " + inputName + " ...");
         Log.i(TAG, "start offline stabilization: " + inputName + " -> " + outputUri);
 
+        FfmpegStabilizer.maxHeight = new int[]{0, 1080, 720, 480}[resolutionSpinner.getSelectedItemPosition()];
+        FfmpegStabilizer.fpsCap = new double[]{0, 30, 25, 24}[fpsSpinner.getSelectedItemPosition()];
+        FfmpegStabilizer.stabLevel = levelSpinner.getSelectedItemPosition();
         try {
             startForegroundService(new Intent(this, StabilizeService.class));
         } catch (Throwable t) {
