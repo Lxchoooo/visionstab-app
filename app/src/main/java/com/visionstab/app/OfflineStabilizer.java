@@ -132,16 +132,19 @@ public class OfflineStabilizer {
             final int fTex1 = tex1;
             final int[] pass1Frames = {0};
             final float[] probeMatrix = new float[16];
+            final float[] flipMatrix = new float[16];
             final boolean[] probeSet = {false};
             runDecoder(decoder1, extractor1, st1, cbHandler, (ptsUs, m) -> {
                 if (!probeSet[0]) {
                     System.arraycopy(m, 0, probeMatrix, 0, 16);
+                    float[] fm = flipOnlyMatrix(probeMatrix);
+                    System.arraycopy(fm, 0, flipMatrix, 0, 16);
                     probeSet[0] = true;
                 }
                 glPass1.bindFramebuffer(TW, TH);
-                // Track in coded-buffer space (identity matrix): no
-                // rotation/squeeze distortion of the motion estimates.
-                glPass1.draw(fTex1, IDENTITY_MATRIX, 1.0f, 0f, 0f, 0f);
+                // Track in coded space via the flip-only matrix: no
+                // rotation/squeeze, and the mirror flip is undone.
+                glPass1.draw(fTex1, flipMatrix, 1.0f, 0f, 0f, 0f);
                 byte[] gray = glPass1.readGray();
                 est.accept(gray);
                 pass1Frames[0]++;
@@ -186,6 +189,8 @@ public class OfflineStabilizer {
                     + " hintDeg=" + hintDeg
                     + " m0=" + probeMatrix[0] + " m1=" + probeMatrix[1]
                     + " m4=" + probeMatrix[4] + " m5=" + probeMatrix[5]);
+            Log.i(TAG, "flipMatrix=" + flipMatrix[0] + "," + flipMatrix[1] + ","
+                    + flipMatrix[4] + "," + flipMatrix[5]);
 
             // ---- trajectory smoothing (non-causal, vidstab-like) ----
             report(progress, "Suavizando trayectoria", 47);
@@ -200,18 +205,30 @@ public class OfflineStabilizer {
             final float[] compY = new float[frameCount];
             final float[] compR = new float[frameCount];
             float[] zoomRaw = new float[frameCount];
+            float[] marginNeed = new float[frameCount];
             for (int i = 0; i < frameCount; i++) {
                 compX[i] = clamp(smX[i] - posX[i], MAX_SHIFT);
                 compY[i] = clamp(smY[i] - posY[i], MAX_SHIFT);
                 compR[i] = clamp(smA[i] - posA[i], MAX_ROT);
-                float need = Math.max(Math.max(Math.abs(compX[i]), Math.abs(compY[i])),
-                        Math.abs(compR[i]) * 0.7f);
-                zoomRaw[i] = clampRange(1f - 2f * need * 1.2f, 0.80f, 0.97f);
+                // vidstab-style optzoom margin: rotation displaces the
+                // corners by up to |rot| * 0.71 (half-diagonal), and it
+                // adds to the translation instead of taking the max.
+                marginNeed[i] = Math.max(Math.abs(compX[i]), Math.abs(compY[i]))
+                        + 0.71f * Math.abs(compR[i]) + 0.012f;
             }
-            float[] zoomSm = gaussianSmooth(zoomRaw, Math.max(2.0, fps * 0.5));
+            int zoomWindow = Math.max(1, fps / 2);
+            for (int i = 0; i < frameCount; i++) {
+                float need = 0f;
+                for (int k = Math.max(0, i - zoomWindow);
+                        k <= Math.min(frameCount - 1, i + zoomWindow); k++) {
+                    if (marginNeed[k] > need) need = marginNeed[k];
+                }
+                zoomRaw[i] = clampRange(1f - 2f * need * 1.15f, 0.78f, 0.97f);
+            }
+            float[] zoomSm = gaussianSmooth(zoomRaw, Math.max(2.0, fps * 0.4));
             final float[] zoomInv = new float[frameCount];
             for (int i = 0; i < frameCount; i++) {
-                zoomInv[i] = clampRange(zoomSm[i], 0.80f, 0.98f);
+                zoomInv[i] = clampRange(zoomSm[i], 0.78f, 0.98f);
             }
 
             // ================= Pass 2: render + encode =================
@@ -266,9 +283,10 @@ public class OfflineStabilizer {
             final int fTex2 = tex2;
             runDecoder(decoder2, extractor2, st2, cbHandler, (ptsUs, m) -> {
                 int idx = Math.min(pass2Frames[0], frameCount - 1);
-                // Coded space, same as tracking: identity matrix keeps
-                // aspect and axes consistent; rotation goes to the hint.
-                glPass2.draw(fTex2, IDENTITY_MATRIX, zoomInv[idx], compX[idx], compY[idx], compR[idx]);
+                // Coded space, same as tracking: flip-only matrix keeps
+                // aspect/axes consistent; rotation goes to the hint.
+                // Compensation is applied pre-matrix in the shader.
+                glPass2.draw(fTex2, flipMatrix, zoomInv[idx], compX[idx], compY[idx], compR[idx]);
                 EGLExt.eglPresentationTimeANDROID(glPass2.display, glPass2.windowSurface, ptsUs * 1000L);
                 if (!EGL14.eglSwapBuffers(glPass2.display, glPass2.windowSurface)) {
                     throw new IllegalStateException("eglSwapBuffers failed");
@@ -380,6 +398,32 @@ public class OfflineStabilizer {
         if (v < min) return min;
         if (v > max) return max;
         return v;
+    }
+
+    private static float[] flipOnlyMatrix(float[] m) {
+        // Remove the rotation component of the SurfaceTexture matrix,
+        // keeping flip + crop scale: A' = A * R(theta)^T where theta is
+        // the angle of A's first column. Translation is preserved.
+        double a00 = m[0], a10 = m[1], a01 = m[4], a11 = m[5];
+        double theta = Math.atan2(a10, a00);
+        double c = Math.cos(theta), s = Math.sin(theta);
+        double b00 = a00 * c + a01 * (-s);
+        double b01 = a00 * s + a01 * c;
+        double b10 = a10 * c + a11 * (-s);
+        double b11 = a10 * s + a11 * c;
+        float[] out = {
+                1f, 0f, 0f, 0f,
+                0f, 1f, 0f, 0f,
+                0f, 0f, 1f, 0f,
+                0f, 0f, 0f, 1f
+        };
+        out[0] = (float) b00;
+        out[1] = (float) b10;
+        out[4] = (float) b01;
+        out[5] = (float) b11;
+        out[12] = m[12];
+        out[13] = m[13];
+        return out;
     }
 
     private static float[] gaussianSmooth(float[] in, double sigma) {
