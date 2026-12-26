@@ -89,6 +89,9 @@ public class GridStabilizer {
         Surface surface2 = null;
         Surface encoderSurface = null;
         MediaMuxer muxer = null;
+        java.lang.Process ffmpegProc = null;
+        java.io.File gridTmpIn = null;
+        java.io.File gridTmpOut = null;
         ParcelFileDescriptor outFd = null;
         boolean muxerStarted = false;
         int tex1 = 0;
@@ -213,55 +216,71 @@ public class GridStabilizer {
                 outH = Math.max(2, (int) Math.round(codedH * scale / 2.0) * 2);
             }
 
-            outFd = ctx.getContentResolver().openFileDescriptor(outputUri, "wt");
-            if (outFd == null) throw new IllegalStateException("cannot open output");
-            muxer = new MediaMuxer(outFd.getFileDescriptor(),
-                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-            if (hintDeg != 0) {
-                muxer.setOrientationHint(hintDeg);
-            }
-
             audioExtractor = new MediaExtractor();
             audioExtractor.setDataSource(ctx, inputUri, null);
             int audioTrackSrc = findTrack(audioExtractor, false);
-            int muxAudioTrack = -1;
-            if (audioTrackSrc >= 0) {
-                audioExtractor.selectTrack(audioTrackSrc);
-                muxAudioTrack = muxer.addTrack(audioExtractor.getTrackFormat(audioTrackSrc));
-            }
+            boolean hasAudio = audioTrackSrc >= 0;
 
-            int bitrate = videoFormat2.containsKey(MediaFormat.KEY_BIT_RATE)
-                    ? videoFormat2.getInteger(MediaFormat.KEY_BIT_RATE) : 10_000_000;
-            if (bitrate <= 0) bitrate = 10_000_000;
-            int fpsInt = (int) Math.max(1, Math.round(1.0 / intervalSec));
-            // Byte-buffer (NV12) input instead of an encoder input
-            // surface: the Qualcomm VENC on this device dies on the
-            // first surface buffer (streamon / dev_empty_buf in
-            // logcat), while YUV420 byte input is portable.
-            MediaFormat encFormat = MediaFormat.createVideoFormat("video/avc", outW, outH);
-            encFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
-            encFormat.setInteger(MediaFormat.KEY_FRAME_RATE, fpsInt);
-            encFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-            encFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
-            encoder = MediaCodec.createEncoderByType("video/avc");
-            encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            encoder.start();
-            MediaFormat negotiated = encoder.getInputFormat();
-            int negotiatedFormat = negotiated.containsKey(MediaFormat.KEY_COLOR_FORMAT)
-                    ? negotiated.getInteger(MediaFormat.KEY_COLOR_FORMAT)
-                    : MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar;
-            boolean planarInput = negotiatedFormat
-                    == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar;
-            final int encStride = Math.max(outW,
-                    negotiated.getInteger(MediaFormat.KEY_STRIDE, outW));
-            final int encSliceH = Math.max(outH,
-                    negotiated.getInteger(MediaFormat.KEY_SLICE_HEIGHT, outH));
-            final boolean fPlanar = planarInput;
-            Log.i(TAG, "grid encoder (byte-input) " + outW + "x" + outH
-                    + " fps=" + fpsInt + " bitrate=" + bitrate
-                    + " format=" + negotiatedFormat + " planar=" + planarInput
-                    + " stride=" + encStride + " sliceH=" + encSliceH);
+            // Encode via the bundled FFmpeg (libx264) fed with raw
+            // NV12 frames on stdin. The MediaCodec HW encoder path
+            // (both surface and byte input) dies at streamon on
+            // this HAL; the FFmpeg binary is proven in-app.
+            gridTmpIn = new java.io.File(ctx.getCacheDir(),
+                    "grid_in_" + System.currentTimeMillis() + ".mp4");
+            gridTmpOut = new java.io.File(ctx.getCacheDir(),
+                    "grid_out_" + System.currentTimeMillis() + ".mp4");
+            copyUriToFile(ctx, inputUri, gridTmpIn);
+            String fpsStr = String.format(java.util.Locale.US, "%.3f", 1.0 / intervalSec);
+            int crf = level == 2 ? 17 : (level == 0 ? 23 : 20);
+            java.io.File ffmpegBin = new java.io.File(
+                    ctx.getApplicationInfo().nativeLibraryDir, "libffmegexec.so");
+            List<String> ffArgs = new ArrayList<>();
+            ffArgs.add(ffmpegBin.getAbsolutePath());
+            ffArgs.add("-y");
+            ffArgs.add("-f"); ffArgs.add("rawvideo");
+            ffArgs.add("-pixel_format"); ffArgs.add("nv12");
+            ffArgs.add("-video_size"); ffArgs.add(outW + "x" + outH);
+            ffArgs.add("-framerate"); ffArgs.add(fpsStr);
+            ffArgs.add("-i"); ffArgs.add("pipe:0");
+            ffArgs.add("-i"); ffArgs.add(gridTmpIn.getAbsolutePath());
+            ffArgs.add("-map"); ffArgs.add("0:v:0");
+            if (hasAudio) {
+                ffArgs.add("-map"); ffArgs.add("1:a:0");
+                ffArgs.add("-c:a"); ffArgs.add("copy");
+            }
+            ffArgs.add("-c:v"); ffArgs.add("libx264");
+            ffArgs.add("-preset"); ffArgs.add("ultrafast");
+            ffArgs.add("-crf"); ffArgs.add(String.valueOf(crf));
+            ffArgs.add("-pix_fmt"); ffArgs.add("yuv420p");
+            if (hintDeg != 0) {
+                ffArgs.add("-metadata:s:v:0");
+                ffArgs.add("rotate=" + hintDeg);
+            }
+            ffArgs.add(gridTmpOut.getAbsolutePath());
+            Log.i(TAG, "grid ffmpeg " + ffArgs);
+            ffmpegProc = new ProcessBuilder(ffArgs)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            final StringBuilder ffmpegLog = new StringBuilder();
+            final java.lang.Process fProc = ffmpegProc;
+            Thread drain = new Thread(() -> {
+                try (java.io.InputStream err = fProc.getErrorStream()) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = err.read(buf)) >= 0) {
+                        synchronized (ffmpegLog) {
+                            ffmpegLog.append(new String(buf, 0, n,
+                                    java.nio.charset.StandardCharsets.UTF_8));
+                            if (ffmpegLog.length() > 32768) {
+                                ffmpegLog.delete(0, ffmpegLog.length() - 32768);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }, "VisionStabFfmpegLog");
+            drain.setDaemon(true);
+            drain.start();
+            final java.io.OutputStream fFfmpegOut = ffmpegProc.getOutputStream();
 
             tex2 = gl.createOesTexture();
             st2 = new SurfaceTexture(tex2);
@@ -271,24 +290,27 @@ public class GridStabilizer {
             decoder2.start();
 
             gl.createOutputTarget(outW, outH);
-            EncoderPump pump = new EncoderPump(encoder, muxer, audioExtractor, muxAudioTrack);
             final int[] pass2Frames = {0};
             final GlWarp glPass2 = gl;
             final int fTex2 = tex2;
             final float aspectF = (float) aspect;
             final int encW = outW;
             final int encH = outH;
-            final MediaCodec fEncoder = encoder;
             runDecoder(decoder2, extractor2, st2, cbHandler, (ptsUs, m) -> {
                 int idx = Math.min(pass2Frames[0], maps.length - 1);
                 double[] mp = maps[idx];
                 glPass2.bindOutputFramebuffer();
                 glPass2.draw(fTex2, flipMatrix, mp[0], mp[1], mp[2], mp[3], aspectF);
                 byte[] nv12 = rgbaToYuv420(glPass2.readFrameRGBA(), encW, encH,
-                        encStride, encSliceH, fPlanar);
-                queueEncoderFrame(fEncoder, nv12, ptsUs, pump);
+                        encW, encH, false);
+                try {
+                    fFfmpegOut.write(nv12);
+                    fFfmpegOut.flush();
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException("ffmpeg stdin write failed: "
+                            + e.getMessage(), e);
+                }
                 pass2Frames[0]++;
-                pump.pump(false);
                 if ((pass2Frames[0] % 15) == 0) {
                     int pct = 47 + (int) (51L * pass2Frames[0] / Math.max(1, frameCount));
                     report(progress, "Renderizando (experimental)", Math.min(98, pct));
@@ -302,28 +324,24 @@ public class GridStabilizer {
             st2.release();
             st2 = null;
 
-            boolean eosSignaled = false;
-            try {
-                int eosIdx = encoder.dequeueInputBuffer(10000);
-                if (eosIdx >= 0) {
-                    encoder.queueInputBuffer(eosIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                    eosSignaled = true;
-                }
-            } catch (Throwable t) {
-                Log.w(TAG, "encoder EOS signal failed: " + t);
-            }
-            pump.pumpUntilEos(eosSignaled ? 15000 : 3000);
-            muxerStarted = pump.started;
-            pump.drainAudio(Long.MAX_VALUE);
             report(progress, "Guardando archivo", 99);
-
-            releaseQuietly(encoder);
-            encoder = null;
-            releaseQuietly(encoderSurface);
-            encoderSurface = null;
-            if (muxer != null && muxerStarted) {
-                muxer.stop();
+            try { ffmpegProc.getOutputStream().close(); } catch (Throwable ignored) {}
+            boolean finished = ffmpegProc.waitFor(180, TimeUnit.SECONDS);
+            if (!finished) {
+                ffmpegProc.destroyForcibly();
+                throw new IllegalStateException("ffmpeg timed out");
             }
+            int exitCode = ffmpegProc.exitValue();
+            if (exitCode != 0) {
+                String tail;
+                synchronized (ffmpegLog) {
+                    tail = ffmpegLog.length() > 4000
+                            ? ffmpegLog.substring(ffmpegLog.length() - 4000)
+                            : ffmpegLog.toString();
+                }
+                throw new IllegalStateException("ffmpeg exit=" + exitCode + " tail: " + tail);
+            }
+            copyFileToUri(gridTmpOut, ctx, outputUri);
             report(progress, "Listo", 100);
         } finally {
             releaseQuietly(decoder1);
@@ -342,6 +360,15 @@ public class GridStabilizer {
             }
             if (outFd != null) {
                 try { outFd.close(); } catch (Throwable ignored) {}
+            }
+            if (ffmpegProc != null) {
+                try { ffmpegProc.destroyForcibly(); } catch (Throwable ignored) {}
+            }
+            if (gridTmpIn != null) {
+                try { gridTmpIn.delete(); } catch (Throwable ignored) {}
+            }
+            if (gridTmpOut != null) {
+                try { gridTmpOut.delete(); } catch (Throwable ignored) {}
             }
             if (gl != null) gl.destroy();
             cbThread.quitSafely();
@@ -420,6 +447,36 @@ public class GridStabilizer {
             return;
         }
         throw new IllegalStateException("encoder input queue stuck (no input buffer)");
+    }
+
+    private static void copyUriToFile(Context ctx, Uri uri, java.io.File dest) throws Exception {
+        java.io.InputStream in = ctx.getContentResolver().openInputStream(uri);
+        if (in == null) throw new IllegalStateException("cannot open input for copy");
+        java.io.OutputStream out = new java.io.FileOutputStream(dest);
+        try {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
+            out.flush();
+        } finally {
+            try { in.close(); } catch (Throwable ignored) {}
+            try { out.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void copyFileToUri(java.io.File src, Context ctx, Uri uri) throws Exception {
+        java.io.InputStream in = new java.io.FileInputStream(src);
+        java.io.OutputStream out = ctx.getContentResolver().openOutputStream(uri, "wt");
+        if (out == null) throw new IllegalStateException("cannot open output for copy");
+        try {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
+            out.flush();
+        } finally {
+            try { in.close(); } catch (Throwable ignored) {}
+            try { out.close(); } catch (Throwable ignored) {}
+        }
     }
 
     private static void report(Progress p, String stage, int percent) {
