@@ -165,9 +165,25 @@ public class OfflineStabilizer {
             // orientation; otherwise keep coded size + container hint.
             boolean matrixRotated = Math.abs(probeMatrix[4]) > Math.abs(probeMatrix[0])
                     || Math.abs(probeMatrix[1]) > Math.abs(probeMatrix[5]);
-            int outW = matrixRotated ? codedH : codedW;
-            int outH = matrixRotated ? codedW : codedH;
+            // NOTE: portrait (1080x1920) HW encoding overloads this SoC
+            // while the decoder instance is alive (vidc H/W limit), so
+            // we always encode in coded orientation and carry the
+            // display rotation in the container hint instead. The hint
+            // is derived from the SurfaceTexture matrix rotation:
+            // camera portrait files use hint 90 for a -90 matrix angle.
+            int outW = codedW;
+            int outH = codedH;
+            int hintDeg = 0;
+            if (matrixRotated) {
+                double ang = Math.toDegrees(Math.atan2(probeMatrix[1], probeMatrix[0]));
+                hintDeg = (int) Math.round((-ang) % 360.0);
+                if (hintDeg < 0) hintDeg += 360;
+                hintDeg = ((hintDeg + 45) / 90 * 90) % 360;
+            } else if (rotation != 0) {
+                hintDeg = rotation;
+            }
             Log.i(TAG, "matrixRotated=" + matrixRotated + " out=" + outW + "x" + outH
+                    + " hintDeg=" + hintDeg
                     + " m0=" + probeMatrix[0] + " m1=" + probeMatrix[1]
                     + " m4=" + probeMatrix[4] + " m5=" + probeMatrix[5]);
 
@@ -209,8 +225,8 @@ public class OfflineStabilizer {
             outFd = ctx.getContentResolver().openFileDescriptor(outputUri, "wt");
             if (outFd == null) throw new IllegalStateException("cannot open output");
             muxer = new MediaMuxer(outFd.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-            if (!matrixRotated && rotation != 0) {
-                muxer.setOrientationHint(rotation);
+            if (hintDeg != 0) {
+                muxer.setOrientationHint(hintDeg);
             }
 
             audioExtractor = new MediaExtractor();
@@ -250,7 +266,9 @@ public class OfflineStabilizer {
             final int fTex2 = tex2;
             runDecoder(decoder2, extractor2, st2, cbHandler, (ptsUs, m) -> {
                 int idx = Math.min(pass2Frames[0], frameCount - 1);
-                glPass2.draw(fTex2, m, zoomInv[idx], compX[idx], compY[idx], compR[idx]);
+                // Coded space, same as tracking: identity matrix keeps
+                // aspect and axes consistent; rotation goes to the hint.
+                glPass2.draw(fTex2, IDENTITY_MATRIX, zoomInv[idx], compX[idx], compY[idx], compR[idx]);
                 EGLExt.eglPresentationTimeANDROID(glPass2.display, glPass2.windowSurface, ptsUs * 1000L);
                 if (!EGL14.eglSwapBuffers(glPass2.display, glPass2.windowSurface)) {
                     throw new IllegalStateException("eglSwapBuffers failed");
