@@ -59,10 +59,20 @@ jobs:
           ln -sf "$TC/bin/aarch64-linux-android28-clang++" "$WORK/shims/aarch64-linux-android-g++"
           for t in ar ranlib strip nm; do ln -sf "$TC/bin/llvm-$t" "$WORK/shims/aarch64-linux-android-$t"; done
           export PATH="$WORK/shims:$TC/bin:$PATH"
+          export CC="$TC/bin/aarch64-linux-android28-clang"
+          export CXX="$TC/bin/aarch64-linux-android28-clang++"
+          export AR="$TC/bin/llvm-ar"
+          export RANLIB="$TC/bin/llvm-ranlib"
+          export STRIP="$TC/bin/llvm-strip"
+          ls "$ANDROID_HOME/ndk"
+          "$CC" --version | head -1
+          echo 'int main(void){return 0;}' > "$WORK/hello.c"
+          "$CC" "$WORK/hello.c" -o "$WORK/hello"
+          file "$WORK/hello"
           cd "$WORK"
           git clone --depth 1 https://code.videolan.org/videolan/x264.git
           cd x264
-          ./configure --prefix="$WORK/x264-install" --host=aarch64-linux-android --cross-prefix=aarch64-linux-android- --sysroot="$TC/sysroot" --enable-static --enable-pic --disable-cli --disable-asm --extra-cflags="-O2"
+          ./configure --prefix="$WORK/x264-install" --host=aarch64-linux-android --cross-prefix=aarch64-linux-android- --cc="$TC/bin/aarch64-linux-android28-clang" --sysroot="$TC/sysroot" --enable-static --enable-pic --disable-cli --disable-asm --extra-cflags="-O2"
           make -j4
           make install
           cd "$WORK"
@@ -73,7 +83,7 @@ jobs:
           git clone --depth 1 --branch release/6.1 https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
           cd ffmpeg-src
           export PKG_CONFIG_LIBDIR="$WORK/x264-install/lib/pkgconfig:$WORK/vidstab-install/lib/pkgconfig"
-          ./configure --target-os=linux --arch=aarch64 --cpu=armv8-a --cross-prefix=aarch64-linux-android- --sysroot="$TC/sysroot" --enable-cross-compile --enable-gpl --enable-libx264 --enable-libvidstab --disable-doc --disable-ffplay --disable-avdevice --disable-network --disable-asm --extra-cflags="-I$WORK/x264-install/include -I$WORK/vidstab-install/include -O2" --extra-ldflags="-L$WORK/x264-install/lib -L$WORK/vidstab-install/lib"
+          ./configure --target-os=linux --arch=aarch64 --cpu=armv8-a --cross-prefix=aarch64-linux-android- --sysroot="$TC/sysroot" --enable-cross-compile --cc="$TC/bin/aarch64-linux-android28-clang" --cxx="$TC/bin/aarch64-linux-android28-clang++" --enable-gpl --enable-libx264 --enable-libvidstab --disable-doc --disable-ffplay --disable-avdevice --disable-network --disable-asm --extra-cflags="-I$WORK/x264-install/include -I$WORK/vidstab-install/include -O2" --extra-ldflags="-L$WORK/x264-install/lib -L$WORK/vidstab-install/lib"
           make -j4 ffmpeg
           cp ffmpeg "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmegexec.so"
           ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
