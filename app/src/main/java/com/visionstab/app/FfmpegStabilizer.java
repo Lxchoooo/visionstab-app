@@ -133,7 +133,7 @@ public class FfmpegStabilizer {
         File nativeDir = new File(ctx.getApplicationInfo().nativeLibraryDir);
         File ffmpeg = new File(nativeDir, FFMPEG_BIN);
         File ld = new File(nativeDir, LD_LINUX);
-        if (!ffmpeg.exists() || !ld.exists()) {
+        if (!ffmpeg.exists()) {
             throw new IllegalStateException("native ffmpeg libs missing in "
                     + nativeDir.getAbsolutePath()
                     + " (build without CI fetch step?)");
