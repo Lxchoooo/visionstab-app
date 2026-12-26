@@ -259,7 +259,7 @@ public class GridStabilizer {
             ffArgs.add(gridTmpOut.getAbsolutePath());
             Log.i(TAG, "grid ffmpeg " + ffArgs);
             ffmpegProc = new ProcessBuilder(ffArgs)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectOutput(new java.io.File("/dev/null"))
                     .start();
             final StringBuilder ffmpegLog = new StringBuilder();
             final java.lang.Process fProc = ffmpegProc;
