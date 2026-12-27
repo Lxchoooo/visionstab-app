@@ -190,24 +190,24 @@ public class GridStabilizer {
                 // run holds the last measured step.
                 int zeroFilled = 0;
                 int n = steps.length;
-                int i = 0;
-                while (i < n) {
-                    double[] s = steps[i];
+                int zi = 0;
+                while (zi < n) {
+                    double[] s = steps[zi];
                     if (s[0] != 0 || s[1] != 0 || s[2] != 0 || s[3] != 0) {
-                        i++;
+                        zi++;
                         continue;
                     }
-                    int j = i;
+                    int j = zi;
                     while (j < n) {
                         double[] t = steps[j];
                         if (t[0] != 0 || t[1] != 0 || t[2] != 0 || t[3] != 0) break;
                         j++;
                     }
-                    double[] prev = i > 0 ? steps[i - 1] : new double[4];
+                    double[] prev = zi > 0 ? steps[zi - 1] : new double[4];
                     double[] next = j < n ? steps[j] : null;
                     if (next != null) {
-                        int base = i == 0 ? 0 : i - 1;
-                        for (int k = (i == 0 ? 1 : i); k < j; k++) {
+                        int base = zi == 0 ? 0 : zi - 1;
+                        for (int k = (zi == 0 ? 1 : zi); k < j; k++) {
                             double f = (double) (k - base) / (double) (j - base);
                             double[] fill = new double[4];
                             for (int c = 0; c < 4; c++) {
@@ -216,13 +216,13 @@ public class GridStabilizer {
                             steps[k] = fill;
                             zeroFilled++;
                         }
-                    } else if (i > 0) {
-                        for (int k = i; k < j; k++) {
+                    } else if (zi > 0) {
+                        for (int k = zi; k < j; k++) {
                             steps[k] = prev.clone();
                             zeroFilled++;
                         }
                     }
-                    i = j;
+                    zi = j;
                 }
                 Log.i(TAG, "grid zeroStepsFilled=" + zeroFilled + "/" + steps.length);
                 double[][] clean = new double[steps.length][];
@@ -237,12 +237,11 @@ public class GridStabilizer {
                 int clamped = 0;
                 double mTx = 0, mTy = 0, mAng = 0, mLs = 0;
                 // Wide enough to pass the real motion of fast pans /
-                // whip turns (the coarse-to-fine estimator now measures
-                // up to ~0.10 frame-heights per frame on the walking
-                // clip; the old 0.04 clamp clipped 189 values there and
-                // added ~1.3 px of residual acceleration), still tight
-                // against single-frame spikes (32 px @270, 3.4 deg,
-                // 3 % scale per frame).
+                // whip turns (the coarse-to-fine estimator measures up
+                // to 0.086 tx / 0.098 ty frame-heights per frame on the
+                // walking clip; the old 0.04 clamp cut 189 step
+                // components there), still far above single-frame
+                // spikes (32 px @270, 3.4 deg, 3 % scale per frame).
                 double[] lim = {0.12, 0.12, 0.06, 0.03};
                 for (int i = 0; i < clean.length; i++) {
                     double[] s = clean[i];
@@ -828,12 +827,14 @@ public class GridStabilizer {
         // Coarse-to-fine tracking. The fine pass runs on the 480x270
         // tracking frame, the coarse pass on its 2x box-downsampled
         // 240x135 copy (8x8 coarse blocks, 16 px grid, +-14 coarse px
-        // = ~+-28 tracking px), then a fine 16x16 match +-4 px around
+        // = +-28 tracking px), then a fine 16x16 match +-4 px around
         // twice the coarse result plus one subpixel refinement on the
         // fine SAD. Scaled 2x from the validated 240x135 replica.
-        // ~5M pixel ops/frame instead of ~40M, and covers pans 2.3x
-        // wider than the old +-12 px-only search (which lost 100 of
-        // 372 frames on the walking clip).
+        // 78 blocks x (29x29 coarse SAD on 8x8 + 9x9 fine SAD on
+        // 16x16) ~= 5.8M pixel ops/frame vs ~15.7M for the old 98
+        // blocks x 25x25 on 16x16, while covering +-32 px pans vs
+        // +-12 px (2.7x wider; the old search returned all-zero steps
+        // on 100 of 372 frames of the walking clip, this one on 3).
         private static final int BLOCK = 16;
         private static final int FINE_SEARCH = 4;
         private static final int CSTEP = 16;

@@ -24,7 +24,7 @@ import java.util.List;
  *   1. vidstabdetect: motion estimation to a transforms file
  *      (translation + rotation, subpixel). When the processed frame
  *      is at least 480 px on its short side it measures a 2x
- *      box-downsampled copy and the trf is rescaled x2 before pass 2.
+ *      downsampled copy and the trf is rescaled x2 before pass 2.
  *   2. vidstabtransform: non-causal trajectory smoothing
  *      (smoothing=30) + optzoom crop, re-encode with libx264 and the
  *      original audio copied (stream copy).
@@ -129,10 +129,11 @@ public class FfmpegStabilizer {
             }
             // Detection at half resolution: vidstabdetect cost scales
             // with the number of searched shifts and pixels per field,
-            // so measuring on a 2x box-downsampled copy cuts pass 1
+            // so measuring on a 2x downsampled copy cuts pass 1
             // from ~87 s to ~20 s on a 12 s 1080p clip (measured) with
-            // comparable residual motion (tracked residual ~9 px vs
-            // ~8 px RMS @1080p). The trf stores motions in detection
+            // comparable residual motion (tracked residual ~9.7/7.4 px
+            // vs ~7.9/8.3 px x/y RMS @1080p, tests/out_track_A.log
+            // and out_track_B.log). The trf stores motions in detection
             // pixels, so it is rescaled x2 before vidstabtransform
             // runs on the full-resolution pass-2 frames.
             boolean halfDetect = false;
@@ -370,7 +371,7 @@ public class FfmpegStabilizer {
      * rescale tests/trf_scale.py; the scaled file was fed to
      * vidstabtransform on a real 1080p clip and tracked jitter stayed
      * near the full-detection result (x 9.7 / y 7.4 px vs x 7.9 /
-     * y 8.3 px RMS @1080p, tests/out_track2.log family).
+     * y 8.3 px RMS @1080p; tests/out_track_B.log and out_track_A.log).
      */
     private static void scaleTrf(File file, double factor) throws IOException {
         long len = file.length();
