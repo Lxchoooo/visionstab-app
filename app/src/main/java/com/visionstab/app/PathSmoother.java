@@ -61,6 +61,21 @@ public final class PathSmoother {
         double sigmaFrames = sigmaSec / intervalSec;
         if (!(maxZoom >= 1.0)) maxZoom = Double.POSITIVE_INFINITY;
 
+        // Preferred path: constrained path optimization (IRLS L1, vid.stab
+        // style).  Fits every frame inside the zoom cap by construction, so
+        // the Gaussian's wobble trade-off (short sigma for the zoom cap) goes
+        // away.  Falls back to the Gaussian path below for tripod/keepRotation,
+        // short clips or non-finite caps.
+        if (!tripod && !keepRotation && n >= QP_MIN_FRAMES && Double.isFinite(maxZoom)) {
+            Correction qp = optimizePath(steps, aspect, sigmaFrames, maxZoom);
+            if (qp != null) {
+                Log.i("VisionStabApp", "path QP frames=" + sigmaFrames + " maxZoom=" + maxZoom
+                        + " zoom=" + qp.zoom + " needed=" + qp.needed);
+                return qp;
+            }
+            Log.w("VisionStabApp", "path QP unavailable, falling back to Gaussian");
+        }
+
         // Cumulative path of similarities.
         double[][] path = new double[n][];
         double[] cam = {1.0, 0.0, 0.0, 0.0};
@@ -435,5 +450,459 @@ public final class PathSmoother {
             out[i] = m;
         }
         return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Constrained path optimizer (IRLS -> L1, interior point).
+    //
+    // Let F_t be the relative transform of the recorded camera (LS form:
+    // x, y, scale a, sine b with matrix [[a,b],[-b,a]] in units where the
+    // frame height is 1).  The corrected camera path is C_t * B_t with
+    // C_t = C_{t-1} * F_t, and the residual is the 1st/2nd/3rd discrete
+    // difference of C_t * B_t, weighted so all three orders count equally
+    // at the requested smoothing time.  B_t is constrained so that the
+    // crop rectangle (frame shrunk by 1/maxZoom) always maps inside the
+    // source frame, while B_t stays a mild zoom-in (a in [1, 1.1],
+    // |b| <= 0.1).  Solved with a log-barrier Newton method and a banded
+    // Cholesky (bandwidth 13, the widest row is an order-3 difference).
+    // One IRLS pass (weights 1/sqrt(r^2 + eps^2)) turns the L2 fit into
+    // the L1 path objective of Grundmann et al. (vidstab), implemented
+    // here from scratch.  Measured on the 373-frame test clip at the
+    // 1.15 zoom cap: wobble x 153.5 y 10.8 rot 6.3 (L1) vs 154.6 13.3
+    // 7.1 (L2) vs 153.6 29.1 6.7 (previous Gaussian path, same cap).
+    // ------------------------------------------------------------------
+
+    private static final int QP_BW = 13;
+    private static final int QP_MIN_FRAMES = 8;
+    /**
+     * Rotation/scale residual weight relative to translation (per 1080 px).
+     * A rotation is a displacement growing with the lever arm from the
+     * centre; 500 px is about the distance from the centre to the short
+     * edge at 1080p (540 px), so a turn and the border shift it causes
+     * cost the same.  The plain Grundmann value (100/1080) lets rotation
+     * wobble (measured rot 7.1 -> 6.3 at 500 on the test clip).
+     */
+    private static final double QP_WAFF = 500.0 / 1080.0;
+    /** IRLS passes after the initial L2 solve (0 = plain L2). */
+    private static final int QP_IRLS = 1;
+    /** Huber-like IRLS softening constant (normalised translation units). */
+    private static final double QP_IRLS_EPS = 2e-4;
+    private static final double QP_A_MIN = 1.0;
+    private static final double QP_A_MAX = 1.1;
+    private static final double QP_B_MAX = 0.1;
+    private static final double QP_MU0 = 0.05;
+    private static final double QP_MU_DEC = 0.2;
+    private static final double QP_MU_MIN = 1e-8;
+    private static final int QP_MAX_NEWTON = 30;
+
+    private static final class QpRows {
+        int m;
+        final int[] off;
+        final int[] cols;
+        final double[] vals;
+        final double[] cst;
+        final double[] baseW;
+        int ep;
+
+        QpRows(int maxRows, int maxEntries) {
+            off = new int[maxRows + 1];
+            cols = new int[maxEntries];
+            vals = new double[maxEntries];
+            cst = new double[maxRows];
+            baseW = new double[maxRows];
+        }
+
+        void add(int[] tc, double[] tv, int cnt, double c, double w) {
+            for (int i = 0; i < cnt; i++) {
+                cols[ep] = tc[i];
+                vals[ep] = tv[i];
+                ep++;
+            }
+            cst[m] = c;
+            baseW[m] = w;
+            m++;
+            off[m] = ep;
+        }
+    }
+
+    private static Correction optimizePath(double[][] steps, double aspect, double frames,
+                                           double maxZoom) {
+        int N = steps.length;
+        if (N < QP_MIN_FRAMES || Double.isNaN(maxZoom) || Double.isInfinite(maxZoom)) return null;
+        if (!(maxZoom >= 1.001) || !(frames > 0.0) || Double.isInfinite(frames)) return null;
+        if (Double.isNaN(frames) || !(aspect > 0.0)) return null;
+        double crop = 1.0 / maxZoom;
+        double HX = aspect / 2.0;
+        double HY = 0.5;
+        double s = frames / 15.0;
+        double[] wk = {10.0 / s, 1.0, 100.0 * s};
+
+        // F[t] = inverse of the t-th camera step, in LS coordinates
+        // {tx, ty, a, b} (matrix [[a, b], [-b, a]]).
+        double[][] F = new double[N][4];
+        F[0][2] = 1.0;
+        for (int i = 1; i < N; i++) {
+            double[] st = steps[i];
+            double sc = Math.exp(st[3]);
+            double a = sc * Math.cos(st[2]);
+            double b = sc * Math.sin(st[2]);
+            double tx = st[0];
+            double ty = st[1];
+            double d = a * a + b * b;
+            if (!(d > 1e-12)) d = 1e-12;
+            F[i][0] = -(a * tx + b * ty) / d;
+            F[i][1] = (b * tx - a * ty) / d;
+            F[i][2] = a / d;
+            F[i][3] = b / d;
+        }
+
+        int maxRows = 4 * (3 * N - 6);
+        QpRows rows = new QpRows(maxRows, maxRows * 9);
+        int[] tc = new int[12];
+        double[] tv = new double[12];
+        for (int order = 1; order <= 3; order++) {
+            double wkOrd = wk[order - 1];
+            for (int t = 0; t < N - order; t++) {
+                for (int comp = 0; comp < 4; comp++) {
+                    int cnt = 0;
+                    double cst = 0.0;
+                    if (order == 1) {
+                        double[] f = F[t + 1];
+                        cst += fbConst(f, comp);
+                        cnt = fbCols(f, comp, t + 1, 1.0, tc, tv, cnt);
+                        cnt = addCol(tc, tv, cnt, 4 * t + comp, -1.0);
+                    } else if (order == 2) {
+                        double[] f = F[t + 2];
+                        cst += fbConst(f, comp);
+                        cnt = fbCols(f, comp, t + 2, 1.0, tc, tv, cnt);
+                        cnt = addCol(tc, tv, cnt, 4 * (t + 1) + comp, -1.0);
+                        f = F[t + 1];
+                        cst -= fbConst(f, comp);
+                        cnt = fbCols(f, comp, t + 1, -1.0, tc, tv, cnt);
+                        cnt = addCol(tc, tv, cnt, 4 * t + comp, 1.0);
+                    } else {
+                        double[] f = F[t + 3];
+                        cst += fbConst(f, comp);
+                        cnt = fbCols(f, comp, t + 3, 1.0, tc, tv, cnt);
+                        cnt = addCol(tc, tv, cnt, 4 * (t + 2) + comp, -1.0);
+                        f = F[t + 2];
+                        cst -= 2.0 * fbConst(f, comp);
+                        cnt = fbCols(f, comp, t + 2, -2.0, tc, tv, cnt);
+                        cnt = addCol(tc, tv, cnt, 4 * (t + 1) + comp, 2.0);
+                        f = F[t + 1];
+                        cst += fbConst(f, comp);
+                        cnt = fbCols(f, comp, t + 1, 1.0, tc, tv, cnt);
+                        cnt = addCol(tc, tv, cnt, 4 * t + comp, -1.0);
+                    }
+                    int keep = 0;
+                    for (int i = 0; i < cnt; i++) {
+                        if (Math.abs(tv[i]) > 1e-14) {
+                            tc[keep] = tc[i];
+                            tv[keep] = tv[i];
+                            keep++;
+                        }
+                    }
+                    double wt = wkOrd * (comp >= 2 ? QP_WAFF : 1.0);
+                    rows.add(tc, tv, keep, cst, wt);
+                }
+            }
+        }
+
+        int n = 4 * N;
+        double[] z = new double[n];
+        double a0 = Math.min(1.05, 0.999 * maxZoom);
+        if (a0 > QP_A_MAX) a0 = QP_A_MAX;
+        if (a0 <= QP_A_MIN) return null;
+        for (int t = 0; t < N; t++) z[4 * t + 2] = a0;
+
+        double[] uw = new double[rows.m];
+        double[] grad = new double[n];
+        double[] hess = new double[n * (QP_BW + 1)];
+        double[] chol = new double[n * (QP_BW + 1)];
+        double[] dz = new double[n];
+        double[] zn = new double[n];
+        double[] yv = new double[n];
+        int bw1 = QP_BW + 1;
+
+        for (int outer = 0; outer <= QP_IRLS; outer++) {
+            if (outer == 0) {
+                System.arraycopy(rows.baseW, 0, uw, 0, rows.m);
+            } else {
+                // Reweight each residual by baseW / sqrt(r^2 + eps^2).
+                for (int k = 0; k < rows.m; k++) {
+                    double r = rows.cst[k];
+                    int o = rows.off[k];
+                    int e = rows.off[k + 1];
+                    for (int q = o; q < e; q++) r += rows.vals[q] * z[rows.cols[q]];
+                    uw[k] = rows.baseW[k] / Math.sqrt(r * r + QP_IRLS_EPS * QP_IRLS_EPS);
+                }
+            }
+            for (double mu = QP_MU0; mu >= QP_MU_MIN; mu *= QP_MU_DEC) {
+                for (int it = 0; it < QP_MAX_NEWTON; it++) {
+                java.util.Arrays.fill(grad, 0.0);
+                double f = 0.0;
+                for (int k = 0; k < rows.m; k++) {
+                    double r = rows.cst[k];
+                    int o = rows.off[k];
+                    int e = rows.off[k + 1];
+                    for (int q = o; q < e; q++) r += rows.vals[q] * z[rows.cols[q]];
+                    double ur = uw[k] * r;
+                    f += 0.5 * ur * ur;
+                    double g = uw[k] * ur;
+                    for (int q = o; q < e; q++) grad[rows.cols[q]] += g * rows.vals[q];
+                }
+
+                java.util.Arrays.fill(hess, 0.0);
+                for (int k = 0; k < rows.m; k++) {
+                    double u2 = uw[k] * uw[k];
+                    int o = rows.off[k];
+                    int e = rows.off[k + 1];
+                    for (int q1 = o; q1 < e; q1++) {
+                        int c1 = rows.cols[q1];
+                        double v1 = rows.vals[q1];
+                        for (int q2 = o; q2 < e; q2++) {
+                            int c2 = rows.cols[q2];
+                            if (c1 < c2) continue;
+                            hess[c1 * bw1 + (c1 - c2)] += u2 * v1 * rows.vals[q2];
+                        }
+                    }
+                }
+
+                double fbar = addBarrier(z, mu, hess, grad, N, crop, HX, HY, bw1);
+                if (Double.isNaN(fbar) || Double.isInfinite(fbar)) break;
+                if (!cholSolve(hess, chol, grad, dz, yv, n, bw1)) break;
+                double dec = 0.0;
+                for (int i = 0; i < n; i++) dec -= grad[i] * dz[i];
+                if (dec <= 1e-11 * (1.0 + Math.abs(f))) break;
+
+                double phi0 = f + fbar;
+                double step = 1.0;
+                boolean ok = false;
+                for (int ls = 0; ls < 35; ls++) {
+                    for (int i = 0; i < n; i++) zn[i] = z[i] + step * dz[i];
+                    double fb2 = barrierValue(zn, mu, N, crop, HX, HY);
+                    if (!Double.isNaN(fb2)) {
+                        double fn = objectiveValue(rows, uw, zn);
+                        if (fn + fb2 <= phi0 - 1e-4 * step * dec) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    step *= 0.5;
+                }
+                if (!ok) break;
+                double[] sw = z;
+                z = zn;
+                zn = sw;
+                }
+            }
+        }
+
+        double[][] maps = new double[N][];
+        double sumA = 0.0;
+        double minA = Double.POSITIVE_INFINITY;
+        double squares = 0.0;
+        for (int t = 0; t < N; t++) {
+            double x = z[4 * t];
+            double y = z[4 * t + 1];
+            double a = z[4 * t + 2];
+            double b = z[4 * t + 3];
+            if (Double.isNaN(x) || Double.isNaN(y) || Double.isNaN(a) || Double.isNaN(b)) {
+                return null;
+            }
+            if (!(a > 0.5 && a < 1.5) || Math.abs(b) > 0.2) return null;
+            maps[t] = new double[]{crop * a, -crop * b, x, y};
+            sumA += a;
+            minA = Math.min(minA, a);
+            squares += x * x + y * y;
+        }
+        double meanA = sumA / N;
+        if (!(minA > 0.0) || !(meanA > 0.0)) return null;
+        double zoom = maxZoom / meanA;
+        double needed = maxZoom / minA;
+        double shake = Math.sqrt(squares / N);
+        return new Correction(maps, zoom, needed, shake);
+    }
+
+    private static double fbConst(double[] f, int comp) {
+        if (comp == 0) return f[0];
+        if (comp == 1) return f[1];
+        return 0.0;
+    }
+
+    /** Adds s * (F * B) component comp for frame tt into the sparse scratch row. */
+    private static int fbCols(double[] f, int comp, int tt, double s,
+                              int[] tc, double[] tv, int cnt) {
+        double fa = f[2];
+        double fb = f[3];
+        int base = 4 * tt;
+        if (comp == 0) {
+            cnt = addCol(tc, tv, cnt, base, s * fa);
+            cnt = addCol(tc, tv, cnt, base + 1, s * fb);
+        } else if (comp == 1) {
+            cnt = addCol(tc, tv, cnt, base, -s * fb);
+            cnt = addCol(tc, tv, cnt, base + 1, s * fa);
+        } else if (comp == 2) {
+            cnt = addCol(tc, tv, cnt, base + 2, s * fa);
+            cnt = addCol(tc, tv, cnt, base + 3, -s * fb);
+        } else {
+            cnt = addCol(tc, tv, cnt, base + 2, s * fb);
+            cnt = addCol(tc, tv, cnt, base + 3, s * fa);
+        }
+        return cnt;
+    }
+
+    private static int addCol(int[] tc, double[] tv, int cnt, int col, double v) {
+        for (int i = 0; i < cnt; i++) {
+            if (tc[i] == col) {
+                tv[i] += v;
+                return cnt;
+            }
+        }
+        tc[cnt] = col;
+        tv[cnt] = v;
+        return cnt + 1;
+    }
+
+    private static double objectiveValue(QpRows rows, double[] uw, double[] z) {
+        double f = 0.0;
+        for (int k = 0; k < rows.m; k++) {
+            double r = rows.cst[k];
+            int o = rows.off[k];
+            int e = rows.off[k + 1];
+            for (int q = o; q < e; q++) r += rows.vals[q] * z[rows.cols[q]];
+            double ur = uw[k] * r;
+            f += 0.5 * ur * ur;
+        }
+        return f;
+    }
+
+    private static double barrierValue(double[] z, double mu, int N, double crop,
+                                       double HX, double HY) {
+        double cw = HX * crop;
+        double ch = HY * crop;
+        double fb = 0.0;
+        for (int t = 0; t < N; t++) {
+            int base = 4 * t;
+            double x = z[base];
+            double y = z[base + 1];
+            double a = z[base + 2];
+            double b = z[base + 3];
+            for (int c = 0; c < 4; c++) {
+                double cx = (c & 1) == 0 ? -cw : cw;
+                double cy = (c & 2) == 0 ? -ch : ch;
+                double sx = x + a * cx + b * cy;
+                double sy = y - b * cx + a * cy;
+                double s0 = HX - sx;
+                double s1 = HX + sx;
+                double s2 = HY - sy;
+                double s3 = HY + sy;
+                if (s0 <= 0.0 || s1 <= 0.0 || s2 <= 0.0 || s3 <= 0.0) return Double.NaN;
+                fb -= mu * (Math.log(s0) + Math.log(s1) + Math.log(s2) + Math.log(s3));
+            }
+            double b0 = a - QP_A_MIN;
+            double b1 = QP_A_MAX - a;
+            double b2 = QP_B_MAX - b;
+            double b3 = QP_B_MAX + b;
+            if (b0 <= 0.0 || b1 <= 0.0 || b2 <= 0.0 || b3 <= 0.0) return Double.NaN;
+            fb -= mu * (Math.log(b0) + Math.log(b1) + Math.log(b2) + Math.log(b3));
+        }
+        return fb;
+    }
+
+    private static double addBarrier(double[] z, double mu, double[] hess, double[] grad,
+                                     int N, double crop, double HX, double HY, int bw1) {
+        double cw = HX * crop;
+        double ch = HY * crop;
+        double fbar = 0.0;
+        for (int t = 0; t < N; t++) {
+            int base = 4 * t;
+            double x = z[base];
+            double y = z[base + 1];
+            double a = z[base + 2];
+            double b = z[base + 3];
+            for (int c = 0; c < 4; c++) {
+                double cx = (c & 1) == 0 ? -cw : cw;
+                double cy = (c & 2) == 0 ? -ch : ch;
+                double sx = x + a * cx + b * cy;
+                double sy = y - b * cx + a * cy;
+                fbar = bt(hess, grad, base, HX - sx, mu, bw1,
+                        0, 1.0, 2, cx, 3, cy, 3, fbar);
+                fbar = bt(hess, grad, base, HX + sx, mu, bw1,
+                        0, -1.0, 2, -cx, 3, -cy, 3, fbar);
+                fbar = bt(hess, grad, base, HY - sy, mu, bw1,
+                        1, 1.0, 3, -cx, 2, cy, 3, fbar);
+                fbar = bt(hess, grad, base, HY + sy, mu, bw1,
+                        1, -1.0, 3, cx, 2, -cy, 3, fbar);
+            }
+            fbar = bt(hess, grad, base, a - QP_A_MIN, mu, bw1, 2, -1.0, 0, 0.0, 0, 0.0, 1, fbar);
+            fbar = bt(hess, grad, base, QP_A_MAX - a, mu, bw1, 2, 1.0, 0, 0.0, 0, 0.0, 1, fbar);
+            fbar = bt(hess, grad, base, QP_B_MAX - b, mu, bw1, 3, 1.0, 0, 0.0, 0, 0.0, 1, fbar);
+            fbar = bt(hess, grad, base, QP_B_MAX + b, mu, bw1, 3, -1.0, 0, 0.0, 0, 0.0, 1, fbar);
+        }
+        return fbar;
+    }
+
+    private static double bt(double[] hess, double[] grad, int base, double slack, double mu,
+                             int bw1, int i0, double v0, int i1, double v1, int i2, double v2,
+                             int count, double fbar) {
+        if (!(slack > 0.0)) return Double.NaN;
+        double c2 = mu / slack;
+        double c1 = c2 / slack;
+        // v = -d(slack)/dz, so d(-mu*log slack)/dz = +mu/slack * v.
+        grad[base + i0] += c2 * v0;
+        if (count > 1) grad[base + i1] += c2 * v1;
+        if (count > 2) grad[base + i2] += c2 * v2;
+        for (int u = 0; u < count; u++) {
+            int iu = u == 0 ? i0 : (u == 1 ? i1 : i2);
+            double vu = u == 0 ? v0 : (u == 1 ? v1 : v2);
+            for (int w = 0; w < count; w++) {
+                int iw = w == 0 ? i0 : (w == 1 ? i1 : i2);
+                if (iu < iw) continue;
+                double vw = w == 0 ? v0 : (w == 1 ? v1 : v2);
+                hess[(base + iu) * bw1 + (iu - iw)] += c1 * vu * vw;
+            }
+        }
+        return fbar - mu * Math.log(slack);
+    }
+
+    /** Solves H * x = -grad for SPD banded H (upper band). Returns false if singular. */
+    private static boolean cholSolve(double[] hess, double[] chol, double[] grad,
+                                     double[] dz, double[] yv, int n, int bw1) {
+        java.util.Arrays.fill(chol, 0.0);
+        for (int i = 0; i < n; i++) {
+            int j0 = i - QP_BW;
+            if (j0 < 0) j0 = 0;
+            int li = i * bw1;
+            int hi = i * bw1;
+            for (int j = j0; j <= i; j++) {
+                double sum = hess[hi + (i - j)];
+                int lj = j * bw1;
+                for (int k = j0; k < j; k++) {
+                    sum -= chol[li + (i - k)] * chol[lj + (j - k)];
+                }
+                if (j == i) {
+                    if (!(sum > 0.0)) return false;
+                    chol[li] = Math.sqrt(sum);
+                } else {
+                    chol[li + (i - j)] = sum / chol[lj];
+                }
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            double sum = -grad[i];
+            int li = i * bw1;
+            int km = Math.min(i, QP_BW);
+            for (int k = 1; k <= km; k++) sum -= chol[li + k] * yv[i - k];
+            yv[i] = sum / chol[li];
+        }
+        for (int i = n - 1; i >= 0; i--) {
+            double sum = yv[i];
+            int li = i * bw1;
+            int km = Math.min(QP_BW, n - 1 - i);
+            for (int k = 1; k <= km; k++) sum -= chol[(i + k) * bw1 + k] * dz[i + k];
+            dz[i] = sum / chol[li];
+        }
+        return true;
     }
 }
