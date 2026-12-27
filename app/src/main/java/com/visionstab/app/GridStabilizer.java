@@ -39,17 +39,20 @@ import java.util.concurrent.TimeUnit;
  *   Pass 1 (track): decode at coded size, render each frame to a
  *     480x270 tracking FBO (flip-only texture matrix, so the
  *     measurement space is the unmirrored coded frame), estimate
- *     per-block motions by SAD block matching with subpixel
- *     refinement, and fit one similarity (shift+turn+zoom) per
- *     frame pair robustly (median prefilter + inlier least squares
- *     with one trim/refit round), in height-normalised units.
+ *     per-block motions coarse-to-fine (2x box-downsampled 240x135
+ *     coarse SAD search, +-4 px fine SAD around twice the coarse
+ *     match, subpixel refinement), and fit one similarity
+ *     (shift+turn+zoom) per frame pair robustly (median prefilter +
+ *     inlier least squares with one trim/refit round), in
+ *     height-normalised units.
  *   Path: cumulative poses are smoothed by PathSmoother (Gaussian
- *     in seconds, reflected end padding, one static zoom, eased
- *     correction when the zoom cap binds).
+ *     in seconds with adaptive width, reflected end padding, one
+ *     static zoom, eased correction only when even the minimum width
+ *     exceeds the zoom cap).
  *   Pass 2 (render): decode again, warp each frame by its map in
- *     the shader (pre-flipOnly-matrix, coded space), encode to
- *     H.264 with the original audio copied, container rotation
- *     hint derived from the texture matrix.
+ *     the shader (pre-flipOnly-matrix, coded space), stream raw
+ *     bottom-up RGBA to FFmpeg (vflip + rotate + libx264, original
+ *     audio copied).
  *
  * Shares the user's settings statics with FfmpegStabilizer
  * (maxHeight / fpsCap / stabLevel). fpsCap is currently ignored
@@ -179,21 +182,47 @@ public class GridStabilizer {
             // zoom 4.39, which made the easing strangle the
             // correction almost everywhere).
             {
-                // Fill dropout frames (estimator null -> zero step)
-                // with the previous step instead of freezing the path.
+                // Fill dropout frames (estimator null -> zero step) by
+                // interpolating between the surrounding valid steps, so
+                // the cumulative path keeps its speed through a lost
+                // frame instead of freezing for it. A leading run ramps
+                // up from the conventional zero at frame 0; a trailing
+                // run holds the last measured step.
                 int zeroFilled = 0;
-                double[] lastStep = null;
-                for (int i = 0; i < steps.length; i++) {
+                int n = steps.length;
+                int i = 0;
+                while (i < n) {
                     double[] s = steps[i];
-                    boolean allZero = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0;
-                    if (allZero) {
-                        if (lastStep != null) {
-                            steps[i] = lastStep.clone();
+                    if (s[0] != 0 || s[1] != 0 || s[2] != 0 || s[3] != 0) {
+                        i++;
+                        continue;
+                    }
+                    int j = i;
+                    while (j < n) {
+                        double[] t = steps[j];
+                        if (t[0] != 0 || t[1] != 0 || t[2] != 0 || t[3] != 0) break;
+                        j++;
+                    }
+                    double[] prev = i > 0 ? steps[i - 1] : new double[4];
+                    double[] next = j < n ? steps[j] : null;
+                    if (next != null) {
+                        int base = i == 0 ? 0 : i - 1;
+                        for (int k = (i == 0 ? 1 : i); k < j; k++) {
+                            double f = (double) (k - base) / (double) (j - base);
+                            double[] fill = new double[4];
+                            for (int c = 0; c < 4; c++) {
+                                fill[c] = prev[c] + (next[c] - prev[c]) * f;
+                            }
+                            steps[k] = fill;
                             zeroFilled++;
                         }
-                    } else {
-                        lastStep = s;
+                    } else if (i > 0) {
+                        for (int k = i; k < j; k++) {
+                            steps[k] = prev.clone();
+                            zeroFilled++;
+                        }
                     }
+                    i = j;
                 }
                 Log.i(TAG, "grid zeroStepsFilled=" + zeroFilled + "/" + steps.length);
                 double[][] clean = new double[steps.length][];
@@ -207,7 +236,14 @@ public class GridStabilizer {
                 }
                 int clamped = 0;
                 double mTx = 0, mTy = 0, mAng = 0, mLs = 0;
-                double[] lim = {0.04, 0.04, 0.03, 0.015};
+                // Wide enough to pass the real motion of fast pans /
+                // whip turns (the coarse-to-fine estimator now measures
+                // up to ~0.10 frame-heights per frame on the walking
+                // clip; the old 0.04 clamp clipped 189 values there and
+                // added ~1.3 px of residual acceleration), still tight
+                // against single-frame spikes (32 px @270, 3.4 deg,
+                // 3 % scale per frame).
+                double[] lim = {0.12, 0.12, 0.06, 0.03};
                 for (int i = 0; i < clean.length; i++) {
                     double[] s = clean[i];
                     mTx = Math.max(mTx, Math.abs(s[0]));
@@ -293,7 +329,10 @@ public class GridStabilizer {
             ffArgs.add(ffmpegBin.getAbsolutePath());
             ffArgs.add("-y");
             ffArgs.add("-f"); ffArgs.add("rawvideo");
-            ffArgs.add("-pixel_format"); ffArgs.add("nv12");
+            // Raw RGBA straight from the warp FBO: swscale converts and
+            // vflips (glReadPixels rows are bottom-up) inside FFmpeg's
+            // SIMD path instead of a per-pixel Java loop.
+            ffArgs.add("-pixel_format"); ffArgs.add("rgba");
             ffArgs.add("-video_size"); ffArgs.add(outW + "x" + outH);
             ffArgs.add("-framerate"); ffArgs.add(fpsStr);
             ffArgs.add("-i"); ffArgs.add("pipe:0");
@@ -309,13 +348,16 @@ public class GridStabilizer {
             ffArgs.add("-pix_fmt"); ffArgs.add("yuv420p");
             // Physical rotation instead of container metadata:
             // movenc in FFmpeg 6.1 ignores the rotate metadata.
+            // vflip turns the bottom-up glReadPixels rows upright.
+            String vf = "vflip";
             if (hintDeg == 90) {
-                ffArgs.add("-vf"); ffArgs.add("transpose=1");
+                vf += ",transpose=1";
             } else if (hintDeg == 270) {
-                ffArgs.add("-vf"); ffArgs.add("transpose=2");
+                vf += ",transpose=2";
             } else if (hintDeg == 180) {
-                ffArgs.add("-vf"); ffArgs.add("transpose=2,transpose=2");
+                vf += ",transpose=2,transpose=2";
             }
+            ffArgs.add("-vf"); ffArgs.add(vf);
             ffArgs.add(gridTmpOut.getAbsolutePath());
             Log.i(TAG, "grid ffmpeg " + ffArgs);
             ffmpegProc = new ProcessBuilder(ffArgs)
@@ -354,17 +396,15 @@ public class GridStabilizer {
             final GlWarp glPass2 = gl;
             final int fTex2 = tex2;
             final float aspectF = (float) aspect;
-            final int encW = outW;
-            final int encH = outH;
+            final byte[] rgbaBuf = new byte[outW * outH * 4];
             runDecoder(decoder2, extractor2, st2, cbHandler, (ptsUs, m) -> {
                 int idx = Math.min(pass2Frames[0], maps.length - 1);
                 double[] mp = maps[idx];
                 glPass2.bindOutputFramebuffer();
                 glPass2.draw(fTex2, flipMatrix, mp[0], mp[1], mp[2], mp[3], aspectF);
-                byte[] nv12 = rgbaToYuv420(glPass2.readFrameRGBA(), encW, encH,
-                        encW, encH, false);
+                glPass2.readFrameRGBA(rgbaBuf);
                 try {
-                    fFfmpegOut.write(nv12);
+                    fFfmpegOut.write(rgbaBuf);
                     fFfmpegOut.flush();
                 } catch (java.io.IOException e) {
                     throw new IllegalStateException("ffmpeg stdin write failed: "
@@ -785,44 +825,84 @@ public class GridStabilizer {
     // ------------------------------------------------------------------
 
     private static class Estimator {
+        // Coarse-to-fine tracking. The fine pass runs on the 480x270
+        // tracking frame, the coarse pass on its 2x box-downsampled
+        // 240x135 copy (8x8 coarse blocks, 16 px grid, +-14 coarse px
+        // = ~+-28 tracking px), then a fine 16x16 match +-4 px around
+        // twice the coarse result plus one subpixel refinement on the
+        // fine SAD. Scaled 2x from the validated 240x135 replica.
+        // ~5M pixel ops/frame instead of ~40M, and covers pans 2.3x
+        // wider than the old +-12 px-only search (which lost 100 of
+        // 372 frames on the walking clip).
         private static final int BLOCK = 16;
-        private static final int SEARCH = 12;
-        private static final int STEP = 32;
+        private static final int FINE_SEARCH = 4;
+        private static final int CSTEP = 16;
+        private static final int CBLOCK = 8;
+        private static final int CSEARCH = 14;
+        private static final int CW = TW / 2;
+        private static final int CH = TH / 2;
+        private static final int MAX_BLOCKS = 128;
         private static final float MAX_SAD_PER_PIXEL = 22f;
 
         private byte[] prev;
+        private byte[] prevCoarse;
         final List<double[]> steps = new ArrayList<>();
 
         void accept(byte[] gray) {
             if (prev == null || gray.length != TW * TH) {
                 prev = gray;
+                prevCoarse = new byte[CW * CH];
+                downsample(gray, prevCoarse);
                 steps.add(new double[]{0, 0, 0, 0});
                 return;
             }
-            double[] step = estimate(prev, gray);
+            byte[] curCoarse = new byte[CW * CH];
+            downsample(gray, curCoarse);
+            double[] step = estimate(prev, prevCoarse, gray, curCoarse);
             prev = gray;
+            prevCoarse = curCoarse;
             steps.add(step != null ? step : new double[]{0, 0, 0, 0});
         }
 
-        private double[] estimate(byte[] prevImg, byte[] currImg) {
-            int maxBlocks = 256;
-            float[] dxs = new float[maxBlocks];
-            float[] dys = new float[maxBlocks];
-            float[] sads = new float[maxBlocks];
-            int[] cxs = new int[maxBlocks];
-            int[] cys = new int[maxBlocks];
+        private static void downsample(byte[] gray, byte[] out) {
+            for (int y = 0; y < CH; y++) {
+                int r0 = (2 * y) * TW;
+                int r1 = r0 + TW;
+                int o = y * CW;
+                for (int x = 0; x < CW; x++) {
+                    int s = (gray[r0 + 2 * x] & 0xff) + (gray[r0 + 2 * x + 1] & 0xff)
+                            + (gray[r1 + 2 * x] & 0xff) + (gray[r1 + 2 * x + 1] & 0xff);
+                    out[o + x] = (byte) (s >> 2);
+                }
+            }
+        }
+
+        private double[] estimate(byte[] prevImg, byte[] prevC,
+                                  byte[] currImg, byte[] currC) {
+            float[] dxs = new float[MAX_BLOCKS];
+            float[] dys = new float[MAX_BLOCKS];
+            float[] sads = new float[MAX_BLOCKS];
+            int[] cxs = new int[MAX_BLOCKS];
+            int[] cys = new int[MAX_BLOCKS];
             int count = 0;
-            for (int cy = 24; cy + BLOCK / 2 + SEARCH < TH - 8 && count < maxBlocks; cy += STEP) {
-                for (int cx = 24; cx + BLOCK / 2 + SEARCH < TW - 8 && count < maxBlocks; cx += STEP) {
-                    float[] m = blockMatch(prevImg, currImg, cx - BLOCK / 2, cy - BLOCK / 2);
-                    if (m != null) {
-                        dxs[count] = m[0];
-                        dys[count] = m[1];
-                        sads[count] = m[2];
-                        cxs[count] = cx;
-                        cys[count] = cy;
-                        count++;
-                    }
+            for (int cy = 20; cy + CBLOCK / 2 + CSEARCH <= CH - 4 && count < MAX_BLOCKS; cy += CSTEP) {
+                for (int cx = 20; cx + CBLOCK / 2 + CSEARCH <= CW - 4 && count < MAX_BLOCKS; cx += CSTEP) {
+                    int cox = cx - CBLOCK / 2;
+                    int coy = cy - CBLOCK / 2;
+                    int[] cm = coarseMatch(prevC, currC, cox, coy);
+                    int ox = 2 * cox;
+                    int oy = 2 * coy;
+                    int[] fm = fineMatch(prevImg, currImg, ox, oy, 2 * cm[0], 2 * cm[1]);
+                    if (fm[2] == Integer.MAX_VALUE) continue;
+                    int bdx = fm[0], bdy = fm[1], best = fm[2];
+                    float fx = subpixel(prevImg, currImg, ox, oy, bdx, bdy, best, true);
+                    float fy = subpixel(prevImg, currImg, ox, oy, bdx, bdy, best, false);
+                    dxs[count] = bdx + fx;
+                    dys[count] = bdy + fy;
+                    sads[count] = best / (float) (BLOCK * BLOCK);
+                    cxs[count] = ox;
+                    cys[count] = oy;
+                    count++;
                 }
             }
             if (count < 10) return null;
@@ -830,8 +910,9 @@ public class GridStabilizer {
             float medY = median(dys, count);
             double[] fit = fitSimilarity(dxs, dys, sads, cxs, cys, count, medX, medY, 2.5f);
             if (fit == null) return null;
-            // Trim and refit once against the similarity residuals.
-            double maxResid = fitResiduals(dxs, dys, cxs, cys, count, fit);
+            // Trim and refit once against the similarity residuals
+            // (first-pass inliers only, like the reference prototype).
+            double maxResid = fitResiduals(dxs, dys, cxs, cys, count, fit, medX, medY, 2.5f);
             if (maxResid > 2.0) {
                 double[] fit2 = fitSimilarity(dxs, dys, sads, cxs, cys, count, medX, medY, 2.5f, fit);
                 if (fit2 != null) fit = fit2;
@@ -910,9 +991,15 @@ public class GridStabilizer {
         }
 
         private double fitResiduals(float[] dxs, float[] dys, int[] cxs, int[] cys,
-                                    int count, double[] fit) {
+                                    int count, double[] fit, float medX, float medY,
+                                    float inlierPx) {
             double max = 0;
             for (int i = 0; i < count; i++) {
+                // Only the blocks that entered the first fit: a single
+                // stray match must not force a refit on its own.
+                if (Math.abs(dxs[i] - medX) > inlierPx || Math.abs(dys[i] - medY) > inlierPx) {
+                    continue;
+                }
                 double xn = (cxs[i] - TW / 2.0) / TH;
                 double yn = (cys[i] - TH / 2.0) / TH;
                 double px = fit[0] * xn - fit[1] * yn + fit[2] - dxs[i] / (double) TH;
@@ -960,32 +1047,63 @@ public class GridStabilizer {
             return copy[count / 2];
         }
 
-        private float[] blockMatch(byte[] prevImg, byte[] currImg, int ox, int oy) {
-            int bestSad = Integer.MAX_VALUE;
-            int bestDx = 0;
-            int bestDy = 0;
-            for (int dy = -SEARCH; dy <= SEARCH; dy++) {
-                for (int dx = -SEARCH; dx <= SEARCH; dx++) {
-                    int sad = sad(prevImg, currImg, ox, oy, ox + dx, oy + dy, bestSad);
-                    if (sad < bestSad) {
-                        bestSad = sad;
-                        bestDx = dx;
-                        bestDy = dy;
+        private int[] coarseMatch(byte[] prevC, byte[] currC, int ox, int oy) {
+            int xlo = Math.max(-CSEARCH, -ox);
+            int xhi = Math.min(CSEARCH, CW - CBLOCK - ox);
+            int ylo = Math.max(-CSEARCH, -oy);
+            int yhi = Math.min(CSEARCH, CH - CBLOCK - oy);
+            int best = Integer.MAX_VALUE;
+            int bdx = 0, bdy = 0;
+            for (int dy = ylo; dy <= yhi; dy++) {
+                for (int dx = xlo; dx <= xhi; dx++) {
+                    int s = sad(prevC, currC, CW, CBLOCK, ox, oy, ox + dx, oy + dy, best);
+                    if (s < best) {
+                        best = s;
+                        bdx = dx;
+                        bdy = dy;
                     }
                 }
             }
-            if (bestSad == Integer.MAX_VALUE) return null;
-            float fx = subpixel(prevImg, currImg, ox, oy, bestDx, bestDy, bestSad, true);
-            float fy = subpixel(prevImg, currImg, ox, oy, bestDx, bestDy, bestSad, false);
-            return new float[]{bestDx + fx, bestDy + fy, bestSad / (float) (BLOCK * BLOCK)};
+            return new int[]{bdx, bdy};
+        }
+
+        private int[] fineMatch(byte[] prevImg, byte[] currImg,
+                                int ox, int oy, int gdx, int gdy) {
+            int xlo = Math.max(gdx - FINE_SEARCH, -ox);
+            int xhi = Math.min(gdx + FINE_SEARCH, TW - BLOCK - ox);
+            int ylo = Math.max(gdy - FINE_SEARCH, -oy);
+            int yhi = Math.min(gdy + FINE_SEARCH, TH - BLOCK - oy);
+            int best = Integer.MAX_VALUE;
+            int bdx = gdx, bdy = gdy;
+            for (int dy = ylo; dy <= yhi; dy++) {
+                for (int dx = xlo; dx <= xhi; dx++) {
+                    int s = sad(prevImg, currImg, TW, BLOCK, ox, oy, ox + dx, oy + dy, best);
+                    if (s < best) {
+                        best = s;
+                        bdx = dx;
+                        bdy = dy;
+                    }
+                }
+            }
+            return new int[]{bdx, bdy, best};
         }
 
         private float subpixel(byte[] prevImg, byte[] currImg, int ox, int oy,
                                int dx, int dy, int bestSad, boolean xAxis) {
-            int sadMinus = sad(prevImg, currImg, ox, oy,
-                    ox + dx + (xAxis ? -1 : 0), oy + dy + (xAxis ? 0 : -1), Integer.MAX_VALUE);
-            int sadPlus = sad(prevImg, currImg, ox, oy,
-                    ox + dx + (xAxis ? 1 : 0), oy + dy + (xAxis ? 0 : 1), Integer.MAX_VALUE);
+            int mdx = ox + dx + (xAxis ? -1 : 0);
+            int mdy = oy + dy + (xAxis ? 0 : -1);
+            int pdx = ox + dx + (xAxis ? 1 : 0);
+            int pdy = oy + dy + (xAxis ? 0 : 1);
+            // The search clamps the integer match to the frame; one
+            // neighbour further can fall off it. No parabola there.
+            if (mdx < 0 || mdy < 0 || mdx > TW - BLOCK || mdy > TH - BLOCK
+                    || pdx < 0 || pdy < 0 || pdx > TW - BLOCK || pdy > TH - BLOCK) {
+                return 0f;
+            }
+            int sadMinus = sad(prevImg, currImg, TW, BLOCK, ox, oy, mdx, mdy,
+                    Integer.MAX_VALUE);
+            int sadPlus = sad(prevImg, currImg, TW, BLOCK, ox, oy, pdx, pdy,
+                    Integer.MAX_VALUE);
             int denom = sadMinus - 2 * bestSad + sadPlus;
             if (denom <= 0) return 0f;
             float offset = 0.5f * (sadMinus - sadPlus) / denom;
@@ -994,13 +1112,13 @@ public class GridStabilizer {
             return offset;
         }
 
-        private int sad(byte[] prevImg, byte[] currImg, int prevX, int prevY,
-                        int currX, int currY, int limit) {
+        private int sad(byte[] prevImg, byte[] currImg, int width, int block,
+                        int prevX, int prevY, int currX, int currY, int limit) {
             int sum = 0;
-            for (int y = 0; y < BLOCK; y++) {
-                int prevRow = (prevY + y) * TW + prevX;
-                int currRow = (currY + y) * TW + currX;
-                for (int x = 0; x < BLOCK; x++) {
+            for (int y = 0; y < block; y++) {
+                int prevRow = (prevY + y) * width + prevX;
+                int currRow = (currY + y) * width + currX;
+                for (int x = 0; x < block; x++) {
                     int d = (prevImg[prevRow + x] & 0xff) - (currImg[currRow + x] & 0xff);
                     sum += d < 0 ? -d : d;
                     if (sum >= limit) return sum;
@@ -1192,15 +1310,17 @@ public class GridStabilizer {
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
         }
 
-        /** Raw RGBA readback, bottom-up rows (glReadPixels order). */
-        byte[] readFrameRGBA() {
+        /** Raw RGBA readback into a caller buffer, bottom-up rows. */
+        void readFrameRGBA(byte[] rgba) {
+            int len = outW * outH * 4;
+            if (rgba.length != len) {
+                throw new IllegalArgumentException("readback buffer " + rgba.length + " != " + len);
+            }
             frameBuffer.position(0);
             GLES20.glReadPixels(0, 0, outW, outH, GLES20.GL_RGBA,
                     GLES20.GL_UNSIGNED_BYTE, frameBuffer);
-            byte[] rgba = new byte[outW * outH * 4];
             frameBuffer.position(0);
-            frameBuffer.get(rgba);
-            return rgba;
+            frameBuffer.get(rgba, 0, len);
         }
 
         void makeCurrentForWindow(Surface surface) {

@@ -91,9 +91,18 @@ public final class PathSmoother {
             poses[i][3] = Math.log(scale);
         }
 
-        // Smoothed poses.
-        double[][] smooth = new double[n][4];
+        // Smoothed poses. Gaussian width is chosen adaptively: the
+        // largest sigma in [MIN_ADAPTIVE_SIGMA_SEC, base] whose full
+        // correction needs no more than maxZoom (sigmaNeeded grows
+        // with sigma). The old fixed-sigma path overshot maxZoom on
+        // walking clips and the per-frame easing below strangled the
+        // correction; easing stays only as the fallback for when even
+        // the minimum sigma overshoots.
+        double[][] smooth;
+        double[][] maps;
+        double needed;
         if (tripod) {
+            smooth = new double[n][4];
             double[] mean = new double[4];
             for (double[] p : poses) {
                 for (int k = 0; k < 4; k++) mean[k] += p[k] / n;
@@ -104,29 +113,43 @@ public final class PathSmoother {
                 smooth[i][2] = keepRotation ? poses[i][2] : mean[2];
                 smooth[i][3] = mean[3];
             }
-        } else {
-            double[][] curves = new double[4][];
-            for (int k = 0; k < 4; k++) {
-                double[] col = new double[n];
-                for (int i = 0; i < n; i++) col[i] = poses[i][k];
-                curves[k] = gaussian(col, sigmaFrames);
-            }
+            maps = new double[n][];
+            needed = 1.0;
             for (int i = 0; i < n; i++) {
-                smooth[i][0] = curves[0][i];
-                smooth[i][1] = curves[1][i];
-                smooth[i][2] = keepRotation ? poses[i][2] : curves[2][i];
-                smooth[i][3] = curves[3][i];
+                maps[i] = mapAt(path, poses, smooth, i, 1.0);
+                needed = Math.max(needed, zoomNeeded(maps[i], aspect));
             }
-        }
-
-        // Maps at full correction, and the static zoom they need.
-        double[][] maps = new double[n][];
-        for (int i = 0; i < n; i++) {
-            maps[i] = mapAt(path, poses, smooth, i, 1.0);
-        }
-        double needed = 1.0;
-        for (int i = 0; i < n; i++) {
-            needed = Math.max(needed, zoomNeeded(maps[i], aspect));
+        } else {
+            double baseFrames = sigmaFrames;
+            double minFrames = Math.min(baseFrames,
+                    MIN_ADAPTIVE_SIGMA_SEC / intervalSec);
+            SigmaEval base = evaluateSigma(path, poses, aspect, baseFrames, keepRotation);
+            SigmaEval chosen = base;
+            if (base.needed > maxZoom + 1e-9 && minFrames < baseFrames) {
+                SigmaEval loEv = evaluateSigma(path, poses, aspect, minFrames, keepRotation);
+                if (loEv.needed > maxZoom + 1e-9) {
+                    chosen = loEv;
+                } else {
+                    double lo = minFrames, hi = baseFrames;
+                    chosen = loEv;
+                    for (int it = 0; it < 10; it++) {
+                        double mid = 0.5 * (lo + hi);
+                        SigmaEval e = evaluateSigma(path, poses, aspect, mid, keepRotation);
+                        if (e.needed <= maxZoom + 1e-9) {
+                            lo = mid;
+                            chosen = e;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                }
+            }
+            smooth = chosen.smooth;
+            maps = chosen.maps;
+            needed = chosen.needed;
+            Log.i("VisionStabApp", "path sigma baseSec=" + sigmaSec + " chosenSec="
+                    + (chosen.sigmaFrames * intervalSec) + " maxZoom=" + maxZoom
+                    + " needed=" + needed + " smoothing=" + chosen.sigmaFrames);
         }
         if (Double.isInfinite(needed)) needed = maxZoom;
         double zoom = Math.min(needed, maxZoom);
@@ -216,6 +239,49 @@ public final class PathSmoother {
             maps[i] = compose(unzoom, maps[i]);
         }
         return new Correction(maps, zoom, needed, shake);
+    }
+
+    /** Minimum Gaussian width the adaptive search may settle on (seconds). */
+    private static final double MIN_ADAPTIVE_SIGMA_SEC = 0.08;
+
+    /** Smoothed poses, full-correction maps and their zoom need for one sigma. */
+    private static final class SigmaEval {
+        final double[][] smooth;
+        final double[][] maps;
+        final double needed;
+        final double sigmaFrames;
+
+        SigmaEval(double[][] smooth, double[][] maps, double needed, double sigmaFrames) {
+            this.smooth = smooth;
+            this.maps = maps;
+            this.needed = needed;
+            this.sigmaFrames = sigmaFrames;
+        }
+    }
+
+    private static SigmaEval evaluateSigma(double[][] path, double[][] poses, double aspect,
+                                           double sigmaFrames, boolean keepRotation) {
+        int n = poses.length;
+        double[][] curves = new double[4][];
+        for (int k = 0; k < 4; k++) {
+            double[] col = new double[n];
+            for (int i = 0; i < n; i++) col[i] = poses[i][k];
+            curves[k] = gaussian(col, sigmaFrames);
+        }
+        double[][] smooth = new double[n][4];
+        for (int i = 0; i < n; i++) {
+            smooth[i][0] = curves[0][i];
+            smooth[i][1] = curves[1][i];
+            smooth[i][2] = keepRotation ? poses[i][2] : curves[2][i];
+            smooth[i][3] = curves[3][i];
+        }
+        double[][] maps = new double[n][];
+        double needed = 1.0;
+        for (int i = 0; i < n; i++) {
+            maps[i] = mapAt(path, poses, smooth, i, 1.0);
+            needed = Math.max(needed, zoomNeeded(maps[i], aspect));
+        }
+        return new SigmaEval(smooth, maps, needed, sigmaFrames);
     }
 
     private static double[] mapAt(double[][] path, double[][] poses,

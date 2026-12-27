@@ -21,8 +21,10 @@ import java.util.List;
  * Literal FFmpeg + libvidstab two-pass stabilization (the same engine
  * and passes used offline from Termux):
  *
- *   1. vidstabdetect: full-resolution motion estimation to a
- *      transforms file (translation + rotation, subpixel).
+ *   1. vidstabdetect: motion estimation to a transforms file
+ *      (translation + rotation, subpixel). When the processed frame
+ *      is at least 480 px on its short side it measures a 2x
+ *      box-downsampled copy and the trf is rescaled x2 before pass 2.
  *   2. vidstabtransform: non-causal trajectory smoothing
  *      (smoothing=30) + optzoom crop, re-encode with libx264 and the
  *      original audio copied (stream copy).
@@ -125,20 +127,44 @@ public class FfmpegStabilizer {
             if (maxHeight > 0) {
                 prefix += "scale=-2:'floor(min(ih," + maxHeight + ")/2)*2',";
             }
+            // Detection at half resolution: vidstabdetect cost scales
+            // with the number of searched shifts and pixels per field,
+            // so measuring on a 2x box-downsampled copy cuts pass 1
+            // from ~87 s to ~20 s on a 12 s 1080p clip (measured) with
+            // comparable residual motion (tracked residual ~9 px vs
+            // ~8 px RMS @1080p). The trf stores motions in detection
+            // pixels, so it is rescaled x2 before vidstabtransform
+            // runs on the full-resolution pass-2 frames.
+            boolean halfDetect = false;
+            int[] srcSize = querySize(ctx, inputUri);
+            if (srcSize != null) {
+                int dw = srcSize[0], dh = srcSize[1];
+                if (maxHeight > 0 && dh > maxHeight) {
+                    double s = (double) maxHeight / dh;
+                    dw = (int) Math.round(dw * s);
+                    dh = maxHeight;
+                }
+                halfDetect = Math.min(dw, dh) >= 480;
+            }
             Log.i(TAG, "settings level=" + level + " maxHeight=" + maxHeight
-                    + " fpsCap=" + fpsCap + " smoothing=" + smoothing + " preset=" + presetName);
+                    + " fpsCap=" + fpsCap + " smoothing=" + smoothing + " preset=" + presetName
+                    + " halfDetect=" + halfDetect);
 
             List<String> pass1 = new ArrayList<>();
             pass1.add("-y");
             pass1.add("-i");
             pass1.add(inputFile.getAbsolutePath());
             pass1.add("-vf");
-            pass1.add(prefix + "vidstabdetect=result=" + transformsFile.getAbsolutePath() + detectSuffix);
+            pass1.add(prefix + (halfDetect ? "scale=iw/2:ih/2," : "")
+                    + "vidstabdetect=result=" + transformsFile.getAbsolutePath() + detectSuffix);
             pass1.add("-f");
             pass1.add("null");
             pass1.add("-");
             runFfmpeg(ffmpeg, pass1,
                     "Detectando movimiento (pasada 1/2)", 2, 43, durationUs, progress);
+            if (halfDetect) {
+                scaleTrf(transformsFile, 2.0);
+            }
 
             List<String> pass2 = new ArrayList<>();
             pass2.add("-y");
@@ -276,6 +302,35 @@ public class FfmpegStabilizer {
         }
     }
 
+    /** Stored video frame size, or null when the retriever cannot tell. */
+    private static int[] querySize(Context ctx, Uri uri) {
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        try {
+            retriever.setDataSource(ctx, uri);
+            String w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+            String h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+            String rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+            if (w != null && h != null) {
+                int iw = Integer.parseInt(w);
+                int ih = Integer.parseInt(h);
+                int r = 0;
+                try { if (rot != null) r = ((Integer.parseInt(rot) % 360) + 360) % 360; }
+                catch (Throwable ignored) {}
+                if (r == 90 || r == 270) {
+                    int tmp = iw;
+                    iw = ih;
+                    ih = tmp;
+                }
+                if (iw > 0 && ih > 0) return new int[]{iw, ih};
+            }
+        } catch (Throwable t) {
+            // Unknown size: detect at full resolution.
+        } finally {
+            try { retriever.release(); } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
     private static double queryFps(Context ctx, Uri uri) {
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {
@@ -300,6 +355,75 @@ public class FfmpegStabilizer {
         } finally {
             try { retriever.release(); } catch (Throwable ignored) {}
         }
+    }
+
+    /**
+     * Rescales a binary vid.stab transform file (TRF1) in place:
+     * local-motion and field coordinates are int16 pixel values in
+     * the detection frame; when detection ran on half-size frames
+     * multiplying v.x, v.y, f.x, f.y and f.size by 2 makes them
+     * match the full-resolution pass-2 frame. Layout after "TRF" +
+     * version char: accuracy/shakiness/stepsize int32, contrast
+     * double (24-byte header), then per frame int32 frameNum, int32
+     * count, count records of (5 int16 + contrast double + match
+     * double = 26 bytes). Layout mirrors tests/trf_parse.py and the
+     * rescale tests/trf_scale.py; the scaled file was fed to
+     * vidstabtransform on a real 1080p clip and tracked jitter stayed
+     * near the full-detection result (x 9.7 / y 7.4 px vs x 7.9 /
+     * y 8.3 px RMS @1080p, tests/out_track2.log family).
+     */
+    private static void scaleTrf(File file, double factor) throws IOException {
+        long len = file.length();
+        if (len < 24 || len > 64L * 1024 * 1024) {
+            throw new IOException("trf unexpected size " + len);
+        }
+        byte[] data = new byte[(int) len];
+        try (InputStream in = new FileInputStream(file)) {
+            int off = 0;
+            while (off < data.length) {
+                int n = in.read(data, off, data.length - off);
+                if (n < 0) throw new IOException("trf short read at " + off);
+                off += n;
+            }
+        }
+        if (data[0] != 'T' || data[1] != 'R' || data[2] != 'F' || (data[3] & 0xff) != '1') {
+            throw new IOException("trf unsupported header");
+        }
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(data)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int pos = 24;
+        long frames = 0;
+        long lms = 0;
+        while (pos < data.length) {
+            if (pos + 8 > data.length) {
+                throw new IOException("trf truncated frame header at " + pos);
+            }
+            int frameNum = buf.getInt(pos);
+            int count = buf.getInt(pos + 4);
+            pos += 8;
+            if (count < 0 || count > (1 << 20) || pos + (long) count * 26L > data.length) {
+                throw new IOException("trf bad motion count " + count + " at " + (pos - 4));
+            }
+            for (int k = 0; k < count; k++) {
+                for (int c = 0; c < 5; c++) {
+                    short v = buf.getShort(pos + c * 2);
+                    int scaled = (int) Math.round(v * factor);
+                    if (scaled > Short.MAX_VALUE) scaled = Short.MAX_VALUE;
+                    if (scaled < Short.MIN_VALUE) scaled = Short.MIN_VALUE;
+                    buf.putShort(pos + c * 2, (short) scaled);
+                }
+                pos += 26;
+            }
+            if (frameNum < 0 || frameNum > (1 << 22)) {
+                throw new IOException("trf bad frame number " + frameNum);
+            }
+            frames++;
+            lms += count;
+        }
+        try (OutputStream out = new FileOutputStream(file)) {
+            out.write(data);
+        }
+        Log.i(TAG, "trf scaled x" + factor + " frames=" + frames + " lms=" + lms);
     }
 
     private static void copyUriToFile(Context ctx, Uri uri, File dest) throws IOException {
